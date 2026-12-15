@@ -268,7 +268,10 @@ def offset_samples(old_zone, new_zone, start, step, count):
 
 def recurrence(old_zone, new_zone, after_year, step, max_samples=MAX_PROBE_INSTANTS):
     """Say which of the three calendar years after ``after_year`` still differ."""
-    years = [after_year + 1, after_year + 2, after_year + 3]
+    # Data can hold placeholders such as 9999-12-31, past which datetime has no years to scan.
+    years = [year for year in range(after_year + 1, after_year + 4) if year < 9999]
+    if not years:
+        return {"years_checked": [], "years_with_differences": [], "every_year": False}
     lengths = [date(year + 1, 1, 1) - date(year, 1, 1) for year in years]
     coarser = {}
     if -(-max(lengths) // step) > max_samples:

@@ -1,0 +1,39 @@
+# Copy this to .github/workflows/ in your own repository. It tests a tzdata
+# bump against your transactions and fails if any of them change reporting day.
+name: tzdata upgrade gate
+
+on: pull_request
+
+permissions:
+  contents: read
+
+env:
+  # The tzdata release you want to move to. Keep the quotes: YAML reads 2026.10 as 2026.1.
+  TZDATA_CANDIDATE: "2026.6"
+
+jobs:
+  tzdata-upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # requirements.txt must pin the tzdata you run today: "--old tzdata" reads the installed package.
+      - run: python -m pip install -r requirements.txt 'tzskew[parquet]>=0.9'
+      # Downloaded, not installed, so the current version stays in place.
+      - run: python -m pip download "tzdata==$TZDATA_CANDIDATE" --no-deps -d "$RUNNER_TEMP/tz"
+      # Exit 1 means rows moved, exit 2 means the check could not run. Both fail the job.
+      - name: Compare reporting days under both tzdata versions
+        run: |
+          tzskew upgrade-check data.parquet --zone-col zone --amount-col amount_minor \
+            --old tzdata --new "$RUNNER_TEMP"/tz/tzdata-*.whl \
+            --format csv --out tz-report
+      # The report lists transaction ids. If other people can see this repository's
+      # logs or artifacts, use representative or synthetic data.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: tz-report
+          path: tz-report
+          if-no-files-found: ignore # no report after exit 2; the failed step says why

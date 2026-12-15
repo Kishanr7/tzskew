@@ -186,6 +186,12 @@ class DiffTests(RulesTestCase):
         self.assertEqual(labels(61), {"step_seconds": 61})
         self.assertEqual(labels(900, spacing={"step_seconds": 900}), {"step_seconds": 900})
 
+    def test_recurrence_stops_at_the_last_year_datetime_can_scan(self):
+        zone = ZoneInfo.from_file(BytesIO(zone_bytes("UTC0")))
+        self.assertEqual(rules.recurrence(zone, zone, 9996, HOUR)["years_checked"], [9997, 9998])
+        self.assertEqual(rules.recurrence(zone, zone, 9999, HOUR), {
+            "years_checked": [], "years_with_differences": [], "every_year": False})
+
     def test_recurrence_coarsens_a_fine_grid(self):
         old = ZoneInfo.from_file(BytesIO(zone_bytes("MST7")))
         new = ZoneInfo.from_file(BytesIO(zone_bytes(ONE_YEAR)))

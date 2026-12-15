@@ -26,6 +26,7 @@ from tzskew_rules import (
     open_source, probe_count, summarize_spans, system_tz_version,
 )
 from tzskew_table import Row, add_input_arguments, is_parquet, parse_timestamp, read_rows
+from tzskew_upgrade import check_output_directory, upgrade_check, write_csv_report
 
 
 BATCH_SIZE = 1000
@@ -416,6 +417,25 @@ def diff_rules_command(options):
                        max_samples=options.max_samples, spacing=spacing)
 
 
+def upgrade_check_command(options):
+    if (options.format == "csv") != (options.out is not None):
+        raise ValueError("--format csv and --out DIR must be used together")
+    if options.zone and len(options.zone) > 1:
+        raise ValueError("upgrade-check takes one --zone; use --zone-col for a zone per row")
+    if options.out is not None:
+        check_output_directory(options.out)
+    report = upgrade_check(
+        options.csv, old=options.old, new=options.new, zone=options.zone and options.zone[0],
+        zone_col=options.zone_col, id_col=options.id_col, ts_col=options.ts_col,
+        amount_col=options.amount_col, naive_as_utc=options.naive_as_utc, bad_rows=options.bad_rows,
+    )
+    rejected = options.bad_rows == "report" and report["rejected"]["count"]
+    status = int(bool(report["moved_rows"] or rejected))
+    if options.out is not None:
+        report = write_csv_report(report, options.out, options.amount_col is not None)
+    return report, status
+
+
 def probe_command(options):
     # Check every input before asking for a connection.
     inventory = "all" in options.zone
@@ -649,7 +669,7 @@ def database_dsn():
     return dsn
 
 
-COMMANDS = ("check", "probe", "baseline", "diff-rules")
+COMMANDS = ("check", "probe", "baseline", "diff-rules", "upgrade-check")
 TOP_LEVEL_OPTIONS = ("-h", "--help", "--version")
 
 
@@ -659,6 +679,14 @@ def tzskew_version():
     except metadata.PackageNotFoundError:
         # Running from a source checkout that was never installed.
         return "unknown (not installed)"
+
+
+def add_data_arguments(parser, zone_help):
+    parser.add_argument("csv", metavar="data", type=Path, help="CSV or Parquet file or directory")
+    zones = parser.add_mutually_exclusive_group(required=True)
+    zones.add_argument("--zone", action="append", help=zone_help)
+    zones.add_argument("--zone-col", help="Column with each row's IANA reporting timezone")
+    add_input_arguments(parser)
 
 
 def add_grid_arguments(parser):
@@ -711,13 +739,7 @@ def build_parser():
         "check", help="Compare Python and PostgreSQL dates for a file of transactions",
         description="Compare the reporting dates Python and PostgreSQL give a CSV or Parquet file of transactions.",
     )
-    check.add_argument("csv", metavar="data", type=Path, help="CSV or Parquet file or directory")
-    check_zones = check.add_mutually_exclusive_group(required=True)
-    check_zones.add_argument(
-        "--zone", action="append", help="IANA reporting timezone; repeat to check several zones",
-    )
-    check_zones.add_argument("--zone-col", help="Column with each row's IANA reporting timezone")
-    add_input_arguments(check)
+    add_data_arguments(check, "IANA reporting timezone; repeat to check several zones")
     check.set_defaults(handler=check_command)
     python_engine_help = "Python timezone library to compare (default: zoneinfo)"
     check.add_argument(
@@ -780,6 +802,25 @@ def build_parser():
     )
     add_grid_arguments(rules)
     rules.set_defaults(handler=diff_rules_command)
+
+    upgrade = commands.add_parser(
+        "upgrade-check", help="Find rows whose date moves between two timezone database versions",
+        description=(
+            "Compare the reporting dates two timezone database versions give a CSV or Parquet file of "
+            "transactions, with no PostgreSQL. Exits 1 if any row moves to another date."
+        ),
+    )
+    add_data_arguments(upgrade, "IANA reporting timezone for every row")
+    add_source_arguments(upgrade)
+    upgrade.add_argument(
+        "--format", choices=("json", "csv"), default="json",
+        help="Print everything as JSON, or write the rows to CSV files in --out (default: json)",
+    )
+    upgrade.add_argument(
+        "--out", type=Path, metavar="DIR",
+        help="Directory for the CSV files, created if missing; existing results are never overwritten",
+    )
+    upgrade.set_defaults(handler=upgrade_check_command)
     return parser
 
 
