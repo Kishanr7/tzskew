@@ -21,13 +21,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import psycopg
 import psycopg.conninfo
 from tzskew_dates import compare_dates, compare_spark_dates
+from tzskew_table import Row, add_input_arguments, is_parquet, parse_timestamp, read_rows
 
 
 BATCH_SIZE = 1000
 MAX_PROBE_INSTANTS = 500_000
-
-# Calendar and ISO week dates accepted by datetime.fromisoformat().
-ISO_DATE_PREFIX = re.compile(r"^[0-9]{4}(?:-?W[0-9]{2}(?:-?[0-9])?|-?[0-9]{2}-?[0-9]{2}).", re.S)
 
 # Keep the order of the CSV intact and bind all user inputs as values.
 # to_char gives YYYY-MM-DD whatever the server's DateStyle.
@@ -65,52 +63,6 @@ def csv_records(path, headers):
             yield line, row
     if not ids:
         raise ValueError("CSV must contain at least one row")
-
-
-def parse_timestamp(text, line):
-    """Parse an ISO 8601 timestamp with a UTC offset and return it in UTC."""
-    try:
-        instant = datetime.fromisoformat(text)
-    except ValueError:
-        if re.search(r"[T ]\d{2}:\d{2}:60(?![0-9])", text):
-            raise ValueError(
-                f"CSV line {line} has a leap second (:60), which Python datetimes "
-                "cannot represent. Use :59 or the following second."
-            ) from None
-        raise ValueError(f"CSV line {line} requires an ISO 8601 timestamp") from None
-    if instant.utcoffset() is None:
-        raise ValueError(
-            f"CSV line {line} requires a timestamp with a UTC offset, such as Z or -07:00"
-        )
-    # fromisoformat can truncate fractions, treat fractional hours as seconds,
-    # and carry invalid offset minutes into the preceding hour.
-    clock = ISO_DATE_PREFIX.sub("", text, count=1).removesuffix("Z")
-    wall_time, *offset_parts = re.split(r"([+-])", clock, maxsplit=1)
-
-    def clock_fields(part):
-        digits, _, fraction = part.replace(":", "").replace(",", ".").partition(".")
-        if fraction and len(digits) != 6:
-            raise ValueError(f"CSV line {line} requires fractions to follow whole seconds")
-        if fraction[6:].strip("0"):
-            raise ValueError(f"CSV line {line} exceeds microsecond precision")
-        return digits.ljust(6, "0"), fraction
-
-    clock_fields(wall_time)
-    offset = instant.utcoffset()
-    if offset_parts:
-        sign, offset_text = offset_parts
-        digits, fraction = clock_fields(offset_text)
-        if int(digits[2:4]) >= 60 or int(digits[4:6]) >= 60:
-            raise ValueError(f"CSV line {line} has an invalid UTC offset")
-        # Some supported Python versions discard fractional offsets below 1s.
-        if digits == "000000" and fraction:
-            offset = timedelta(microseconds=int(fraction[:6].ljust(6, "0")))
-            if sign == "-":
-                offset = -offset
-    try:
-        return instant.replace(tzinfo=UTC) - offset
-    except OverflowError:
-        raise ValueError(f"CSV line {line} has a timestamp outside the supported range") from None
 
 
 def read_events(path, *, include_amounts=False):
@@ -339,6 +291,71 @@ def check_events(events: Iterable[tuple[str, datetime]], *, zone: str,
         raise RuntimeError(postgres_error_message(exc, connection_string)) from None
 
 
+def zone_lookup(library):
+    """Return a test for whether the selected Python library knows a zone name."""
+    if library == "pytz":
+        pytz_module()  # Report a missing package once, not as an unknown zone per row.
+
+    def exists(name):
+        try:
+            python_zone(name, library)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            return False
+        return True
+    return exists
+
+
+def check_rows(rows, rejected, zones, bad_rows, dsn, library):
+    """Compare rows in the requested zones, or each row in its own zone if zones is None."""
+    per_row = zones is None
+    if per_row:
+        groups = {}
+        for row in rows:
+            groups.setdefault(row.zone, []).append((row.id, row.instant))
+        groups = dict(sorted(groups.items()))
+    else:
+        groups = dict.fromkeys(zones, [(row.id, row.instant) for row in rows])
+    with postgres_connection(dsn) as connection:
+        reports = [compare(group, key, connection, library) for key, group in groups.items()]
+    if per_row:
+        for report in reports:
+            report["rows"] = len(groups[report["zone"]])
+    report, status = combine_reports(reports, inventory=per_row)
+    if per_row or bad_rows != "fail":
+        report["rejected"] = rejected
+        if "summary" in report:
+            report["summary"]["rejected"] = rejected["count"]
+        if bad_rows == "report" and rejected["count"]:
+            status = 1
+    return report, status
+
+
+def check_table(data, *, zone: str | None = None, zone_col: str | None = None, id_col: str = "id",
+                ts_col: str = "timestamp", amount_col: str | None = None, naive_as_utc: bool = False,
+                bad_rows: str = "report", dsn: str | None = None, library: str = "zoneinfo") -> dict:
+    """Compare a CSV or Parquet path, pyarrow.Table or pandas DataFrame with PostgreSQL.
+
+    Pass one zone for every row, or zone_col to read a zone per row. Returns the
+    report 'tzskew check' prints. With no explicit dsn, reads TZSKEW_DSN.
+    """
+    if (zone is None) == (zone_col is None):
+        raise ValueError("Pass exactly one of zone and zone_col")
+    if library not in PYTHON_LIBRARIES:
+        raise ValueError(f"Unknown Python timezone library: {library!r}")
+    if zone is not None:
+        python_zone(zone, library)
+    rows, rejected = read_rows(
+        data, id_col=id_col, ts_col=ts_col, zone_col=zone_col, amount_col=amount_col,
+        naive_as_utc=naive_as_utc, bad_rows=bad_rows, zone_exists=zone_lookup(library),
+    )
+    connection_string = database_dsn() if dsn is None else dsn
+    zones = None if zone is None else [zone]
+    try:
+        return check_rows(rows, rejected, zones, bad_rows, connection_string, library)[0]
+    except psycopg.Error as exc:
+        raise RuntimeError(postgres_error_message(exc, connection_string)) from None
+
+
 def format_offset(seconds):
     sign = "-" if seconds < 0 else "+"
     hours, rest = divmod(abs(seconds), 3600)
@@ -439,14 +456,22 @@ def combine_reports(reports, *, inventory=False):
 
 def check_command(options):
     # Check every input before asking for a connection.
-    if "all" in options.zone:
+    if "all" in (options.zone or ()):
         raise ValueError("--zone all is only supported by probe")
-    zones = requested_zones(options)
-    transactions = read_transactions(options.csv)
-    dsn = database_dsn()
-    with postgres_connection(dsn) as connection:
-        reports = [compare(transactions, key, connection, options.python_engine) for key in zones]
-    return combine_reports(reports)
+    zones = requested_zones(options) if options.zone else None
+    defaults = (options.id_col, options.ts_col, options.bad_rows) == ("id", "timestamp", "fail")
+    if (defaults and zones and not options.amount_col and not options.naive_as_utc
+            and not is_parquet(options.csv)):
+        # The strict id,timestamp fixture reader, whatever the file is called.
+        rows = [Row(key, instant, None, None) for key, instant in read_transactions(options.csv)]
+        rejected = None
+    else:
+        rows, rejected = read_rows(
+            options.csv, id_col=options.id_col, ts_col=options.ts_col, zone_col=options.zone_col,
+            amount_col=options.amount_col, naive_as_utc=options.naive_as_utc,
+            bad_rows=options.bad_rows, zone_exists=zone_lookup(options.python_engine),
+        )
+    return check_rows(rows, rejected, zones, options.bad_rows, database_dsn(), options.python_engine)
 
 
 def probe_command(options):
@@ -727,14 +752,16 @@ def build_parser():
     )
 
     check = commands.add_parser(
-        "check", help="Compare Python and PostgreSQL dates for a CSV of transactions",
-        description="Compare the reporting dates Python and PostgreSQL give a CSV of transactions.",
+        "check", help="Compare Python and PostgreSQL dates for a file of transactions",
+        description="Compare the reporting dates Python and PostgreSQL give a CSV or Parquet file of transactions.",
     )
-    check.add_argument("csv", type=Path, help="CSV with id,timestamp columns")
-    check.add_argument(
-        "--zone", required=True, action="append",
-        help="IANA reporting timezone; repeat to check several zones",
+    check.add_argument("csv", metavar="data", type=Path, help="CSV or Parquet file or directory")
+    check_zones = check.add_mutually_exclusive_group(required=True)
+    check_zones.add_argument(
+        "--zone", action="append", help="IANA reporting timezone; repeat to check several zones",
     )
+    check_zones.add_argument("--zone-col", help="Column with each row's IANA reporting timezone")
+    add_input_arguments(check)
     check.set_defaults(handler=check_command)
     python_engine_help = "Python timezone library to compare (default: zoneinfo)"
     check.add_argument(

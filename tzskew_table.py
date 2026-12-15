@@ -1,0 +1,331 @@
+"""Read transactions from CSV, Parquet, pyarrow or pandas into plain rows."""
+
+import csv
+import re
+import sys
+from collections import Counter
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from functools import cache
+from pathlib import Path
+from typing import NamedTuple
+
+
+BAD_ROWS = ("fail", "report", "ignore")
+MAX_REJECTED_ROWS = 1000
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+UNITS_PER_SECOND = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
+
+# Arrow gives a column with only nulls the type null.
+TEXT_TYPES = ("string", "large_string", "string_view", "null")
+
+# Calendar and ISO week dates accepted by datetime.fromisoformat().
+ISO_DATE_PREFIX = re.compile(r"^[0-9]{4}(?:-?W[0-9]{2}(?:-?[0-9])?|-?[0-9]{2}-?[0-9]{2}).", re.S)
+
+
+class Row(NamedTuple):
+    id: str | int
+    instant: datetime
+    zone: str | None
+    amount: int | None
+
+
+class NaiveTimestamp(ValueError):
+    pass
+
+
+class BadRow(Exception):
+    """Carries (reason, explanation); the explanation follows the row's label."""
+
+
+def parse_timestamp(text, line):
+    """Parse an ISO 8601 timestamp with a UTC offset and return it in UTC."""
+    try:
+        instant = datetime.fromisoformat(text)
+    except ValueError:
+        if re.search(r"[T ]\d{2}:\d{2}:60(?![0-9])", text):
+            raise ValueError(
+                f"CSV line {line} has a leap second (:60), which Python datetimes "
+                "cannot represent. Use :59 or the following second."
+            ) from None
+        raise ValueError(f"CSV line {line} requires an ISO 8601 timestamp") from None
+    if instant.utcoffset() is None:
+        raise NaiveTimestamp(
+            f"CSV line {line} requires a timestamp with a UTC offset, such as Z or -07:00"
+        )
+    # fromisoformat can truncate fractions, treat fractional hours as seconds,
+    # and carry invalid offset minutes into the preceding hour.
+    clock = ISO_DATE_PREFIX.sub("", text, count=1).removesuffix("Z")
+    wall_time, *offset_parts = re.split(r"([+-])", clock, maxsplit=1)
+
+    def clock_fields(part):
+        digits, _, fraction = part.replace(":", "").replace(",", ".").partition(".")
+        if fraction and len(digits) != 6:
+            raise ValueError(f"CSV line {line} requires fractions to follow whole seconds")
+        if fraction[6:].strip("0"):
+            raise ValueError(f"CSV line {line} exceeds microsecond precision")
+        return digits.ljust(6, "0"), fraction
+
+    clock_fields(wall_time)
+    offset = instant.utcoffset()
+    if offset_parts:
+        sign, offset_text = offset_parts
+        digits, fraction = clock_fields(offset_text)
+        if int(digits[2:4]) >= 60 or int(digits[4:6]) >= 60:
+            raise ValueError(f"CSV line {line} has an invalid UTC offset")
+        # Some supported Python versions discard fractional offsets below 1s.
+        if digits == "000000" and fraction:
+            offset = timedelta(microseconds=int(fraction[:6].ljust(6, "0")))
+            if sign == "-":
+                offset = -offset
+    try:
+        return instant.replace(tzinfo=UTC) - offset
+    except OverflowError:
+        raise ValueError(f"CSV line {line} has a timestamp outside the supported range") from None
+
+
+def pyarrow_module():
+    try:
+        import pyarrow
+        import pyarrow.parquet
+    except ImportError:
+        raise ValueError("Table input needs pyarrow: pip install 'tzskew[parquet]'") from None
+    return pyarrow
+
+
+def is_parquet(path):
+    path = Path(path)
+    return path.is_dir() or path.suffix.lower() == ".parquet"
+
+
+def is_instance(data, module, name):
+    """Check a type from an optional package; its instances exist only once it is imported."""
+    kind = getattr(sys.modules.get(module), name, None)
+    return kind is not None and isinstance(data, kind)
+
+
+def check_columns(names, columns, source):
+    for column in columns:
+        count = list(names).count(column)
+        if count != 1:
+            problem = "no column" if count == 0 else "more than one column"
+            raise ValueError(f"{source} has {problem} named {column!r}")
+
+
+@contextmanager
+def arrow_errors(pa, source):
+    try:
+        yield
+    except (pa.ArrowException, OverflowError, OSError) as exc:
+        # Arrow reports corrupt pages as OSError without an errno. Real file errors have one.
+        if isinstance(exc, OSError) and exc.errno is not None:
+            raise
+        raise ValueError(f"Cannot read {source}: {' '.join(str(exc).split())}") from None
+
+
+def read_csv(path, columns):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        header = next(reader, None)
+        if header is None:
+            raise ValueError("CSV is empty")
+        check_columns(header, columns, "CSV header")
+        values = {column: [] for column in columns}
+        fields = [(header.index(column), values[column]) for column in columns]
+        lines = []
+        for row in reader:
+            if len(row) != len(header):
+                raise ValueError(f"CSV line {reader.line_num} requires {len(header)} fields")
+            lines.append(reader.line_num)
+            for index, target in fields:
+                target.append(row[index])
+    return lines, values
+
+
+def read_parquet(path, columns):
+    pa = pyarrow_module()
+    # Fail here on a missing path, which pyarrow would go on to try as a URI.
+    path.stat()
+    with arrow_errors(pa, "Parquet input"):
+        names = pa.parquet.ParquetDataset(path).schema.names
+        check_columns(names, columns, "Parquet input")
+        return pa.parquet.read_table(path, columns=columns)
+
+
+def arrow_from_pandas(frame, columns, ts_col, naive_as_utc):
+    pa = pyarrow_module()
+    check_columns(frame.columns, columns, "DataFrame")
+    frame = frame[columns]
+    if frame[ts_col].dtype == object and not naive_as_utc:
+        # Arrow would silently take the naive ones as UTC. NaT is the value unequal to itself.
+        naive = {value.tzinfo is None for value in frame[ts_col]
+                 if isinstance(value, datetime) and value == value}
+        if len(naive) == 2:
+            raise ValueError(f"Column {ts_col!r} mixes timestamps with and without a timezone")
+    with arrow_errors(pa, "DataFrame"):
+        return pa.Table.from_pandas(frame, preserve_index=False)
+
+
+def arrow_values(table, columns, *, id_col, ts_col, zone_col):
+    """Return ({column: list}, timestamp type or None when timestamps are text)."""
+    pa = pyarrow_module()
+    values, ts_type = {}, None
+    with arrow_errors(pa, "table"):
+        for name in columns:
+            column = table.column(name)
+            # Partition keys and pandas categories arrive dictionary-encoded.
+            if pa.types.is_dictionary(column.type):
+                column = column.cast(column.type.value_type)
+            kind = column.type
+            text = str(kind) in TEXT_TYPES
+            if name == id_col and not (text or pa.types.is_integer(kind)):
+                raise ValueError(f"ID column {name!r} must hold strings or integers, not {kind}")
+            if name == zone_col and not text:
+                raise ValueError(f"Zone column {name!r} must hold strings, not {kind}")
+            if name == ts_col and not text:
+                if not pa.types.is_timestamp(kind):
+                    raise ValueError(f"Timestamp column {name!r} must hold timestamps or strings, not {kind}")
+                ts_type = kind
+                # Nanoseconds do not fit a datetime, so to_pylist() on them can fail.
+                column = column.cast(pa.int64())
+            elif pa.types.is_temporal(kind):
+                # An amount column of dates: every value is invalid, so none needs converting.
+                column = pa.nulls(len(column))
+            values[name] = column.to_pylist()
+    return values, ts_type
+
+
+def is_blank(value):
+    return value is None or isinstance(value, str) and not value.strip()
+
+
+def to_instant(value, line, ts_type, naive_as_utc):
+    if is_blank(value):
+        raise BadRow("null_timestamp", "has no timestamp")
+    if ts_type is None:
+        try:
+            try:
+                return parse_timestamp(value, line)
+            except NaiveTimestamp:
+                if not naive_as_utc:
+                    raise
+                return parse_timestamp(value + "Z", line)
+        except ValueError as exc:
+            reason = "naive_timestamp" if isinstance(exc, NaiveTimestamp) else "invalid_timestamp"
+            raise BadRow(reason, str(exc).removeprefix(f"CSV line {line} ")) from None
+    if ts_type.tz is None and not naive_as_utc:
+        raise BadRow("naive_timestamp", "requires a timestamp with a timezone")
+    try:
+        # Floor: truncating toward zero would move instants before 1970 into the next second.
+        return EPOCH + timedelta(microseconds=value * 10**6 // UNITS_PER_SECOND[ts_type.unit])
+    except OverflowError:
+        raise BadRow("invalid_timestamp", "has a timestamp outside the supported range") from None
+
+
+def to_amount(value):
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
+        try:
+            return int(value)
+        except ValueError:  # Python limits how many digits it converts.
+            pass
+    elif type(value) is int:
+        return value
+    # pandas turns an integer column with a gap into floats.
+    elif (isinstance(value, Decimal) and value.is_finite()
+          or isinstance(value, float) and abs(value) < 2**53) and int(value) == value:
+        return int(value)
+    raise BadRow("invalid_amount", "requires an integer amount")
+
+
+def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_col=None,
+              naive_as_utc=False, bad_rows="fail", zone_exists=None):
+    """Return (rows, rejected) from a CSV or Parquet path, a pyarrow Table or a pandas DataFrame."""
+    if bad_rows not in BAD_ROWS:
+        raise ValueError(f"bad_rows must be one of {', '.join(BAD_ROWS)}, not {bad_rows!r}")
+    columns = list(dict.fromkeys(
+        column for column in (id_col, ts_col, zone_col, amount_col) if column is not None
+    ))
+    label, position, table, ts_type = "Row", "row_index", None, None
+    if isinstance(data, (str, Path)):
+        path = Path(data)
+        if is_parquet(path):
+            table = read_parquet(path, columns)
+        elif path.suffix.lower() == ".csv":
+            label, position = "CSV line", "row"
+            numbers, values = read_csv(path, columns)
+        else:
+            raise ValueError(
+                f"Input must be a .csv file, a .parquet file or a directory of Parquet files: {str(data)!r}"
+            )
+    elif is_instance(data, "pyarrow", "Table"):
+        table = data
+        check_columns(table.column_names, columns, "Table")
+    elif is_instance(data, "pandas", "DataFrame"):
+        table = arrow_from_pandas(data, columns, ts_col, naive_as_utc)
+    else:
+        raise TypeError(
+            "Input must be a CSV or Parquet path, a pyarrow Table or a pandas DataFrame, "
+            f"not {type(data).__module__}.{type(data).__name__}"
+        )
+    if table is not None:
+        numbers = range(table.num_rows)
+        values, ts_type = arrow_values(table, columns, id_col=id_col, ts_col=ts_col, zone_col=zone_col)
+    if not numbers:
+        raise ValueError("Input must contain at least one row")
+
+    copies = Counter(values[id_col])
+    known_zone = cache(zone_exists or (lambda name: True))
+
+    def convert(number, key, timestamp, zone, amount):
+        if is_blank(key):
+            raise BadRow("missing_id", "requires an ID")
+        if copies[key] > 1:
+            raise BadRow("duplicate_id", f"has a duplicate ID {key!r}")
+        instant = to_instant(timestamp, number, ts_type, naive_as_utc)
+        if zone_col is not None:
+            if is_blank(zone):
+                raise BadRow("null_zone", "has no timezone")
+            if not known_zone(zone):
+                raise BadRow("unknown_zone", f"has an unknown timezone {zone!r}")
+        return Row(key, instant, zone, None if amount_col is None else to_amount(amount))
+
+    absent = [None] * len(numbers)
+    fields = [absent if column is None else values[column]
+              for column in (id_col, ts_col, zone_col, amount_col)]
+    rows, rejected, reasons = [], [], Counter()
+    for number, key, *rest in zip(numbers, *fields, strict=True):
+        try:
+            rows.append(convert(number, key, *rest))
+        except BadRow as exc:
+            reason, explanation = exc.args
+            if bad_rows == "fail":
+                if reason == "duplicate_id":
+                    # This is the first copy, so point at the next one too.
+                    first = values[id_col].index(key)
+                    repeat = numbers[values[id_col].index(key, first + 1)]
+                    explanation += f", repeated on {label} {repeat}"
+                raise ValueError(f"{label} {number} {explanation}") from None
+            reasons[reason] += 1
+            if len(rejected) < MAX_REJECTED_ROWS:
+                rejected.append({position: number, "id": key, "reason": reason})
+    if not rows:
+        counts = ", ".join(f"{count} {reason}" for reason, count in reasons.items())
+        raise ValueError(f"Input has no valid rows ({counts})")
+    return rows, {"count": reasons.total(), "by_reason": dict(reasons), "rows": rejected}
+
+
+def add_input_arguments(parser):
+    parser.add_argument("--id-col", default="id", metavar="NAME", help="ID column (default: id)")
+    parser.add_argument(
+        "--ts-col", default="timestamp", metavar="NAME", help="Timestamp column (default: timestamp)"
+    )
+    parser.add_argument("--amount-col", metavar="NAME", help="Amount column, in integer minor units")
+    parser.add_argument(
+        "--naive-as-utc", action="store_true",
+        help="Read timestamps without a timezone as UTC, as in Spark INT96 Parquet",
+    )
+    parser.add_argument(
+        "--bad-rows", choices=BAD_ROWS, default="fail",
+        help="Stop at the first bad row, or skip bad rows and report or ignore them (default: fail)",
+    )
