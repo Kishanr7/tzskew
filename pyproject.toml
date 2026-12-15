@@ -26,4 +26,4 @@ Repository = "https://github.com/Kishanr7/tzskew"
 tzskew = "tzskew:main"
 
 [tool.setuptools]
-py-modules = ["tzskew", "tzskew_dates", "tzskew_table"]
+py-modules = ["tzskew", "tzskew_dates", "tzskew_rules", "tzskew_table"]
