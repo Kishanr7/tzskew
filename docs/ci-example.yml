@@ -20,6 +20,8 @@ jobs:
         with:
           python-version: "3.13"
       # requirements.txt must pin the tzdata you run today: "--old tzdata" reads the installed package.
+      # Python uses that package only where it finds no system timezone files, or with PYTHONTZPATH="".
+      # If your application uses the system files, run this job in its image with "--old system".
       - run: python -m pip install -r requirements.txt 'tzskew[parquet]>=0.9'
       # Downloaded, not installed, so the current version stays in place.
       - run: python -m pip download "tzdata==$TZDATA_CANDIDATE" --no-deps -d "$RUNNER_TEMP/tz"

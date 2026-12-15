@@ -114,6 +114,22 @@ class CheckTableTests(TableCase):
         self.assertEqual(run_main("check", "--zone", "UTC", str(path))[1]["checked"], 3)
         self.assert_exits_two("check", "--zone", "UTC", "--bad-rows", "report", str(path), message="Parquet")
 
+    def test_abbreviations_of_zone_still_work(self):
+        for flag in ("--z", "--zo", "--zon"):
+            with self.subTest(flag=flag):
+                self.assertEqual(run_main("check", flag, "UTC", str(EXAMPLE))[1]["zone"], "UTC")
+                self.assertEqual(run_main("--zone", "UTC", f"{flag}=Asia/Kolkata", str(EXAMPLE))[1]["zones"],
+                                 ["UTC", "Asia/Kolkata"])
+
+    def test_empty_amount_column_is_an_error(self):
+        self.assert_exits_two("check", "--zone", "UTC", "--amount-col", "", str(EXAMPLE), message="no column")
+
+    def test_zone_names_only_windows_accepts_are_unknown(self):
+        for zone in ("UTC.", "America\\Vancouver", "UTC::$DATA"):
+            with self.subTest(zone=zone):
+                path = self.write(f"id,timestamp,zone\na,2026-11-02T06:30:00Z,{zone}\n")
+                self.assert_exits_two("check", "--zone-col", "zone", path, message="unknown timezone")
+
     def test_parquet_errors_are_one_line(self):
         path = self.write("not parquet", "events.parquet")
         with mock.patch.dict(sys.modules, {"pyarrow": None, "pyarrow.parquet": None}):

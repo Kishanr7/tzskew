@@ -190,7 +190,7 @@ class DiffTests(RulesTestCase):
         zone = ZoneInfo.from_file(BytesIO(zone_bytes("UTC0")))
         self.assertEqual(rules.recurrence(zone, zone, 9996, HOUR)["years_checked"], [9997, 9998])
         self.assertEqual(rules.recurrence(zone, zone, 9999, HOUR), {
-            "years_checked": [], "years_with_differences": [], "every_year": False})
+            "years_checked": [], "years_with_differences": [], "every_year": None})
 
     def test_recurrence_coarsens_a_fine_grid(self):
         old = ZoneInfo.from_file(BytesIO(zone_bytes("MST7")))

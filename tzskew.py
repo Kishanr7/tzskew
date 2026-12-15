@@ -288,6 +288,9 @@ def zone_lookup(library):
         pytz_module()  # Report a missing package once, not as an unknown zone per row.
 
     def exists(name):
+        # Windows opens these as if they were spelled correctly. PostgreSQL would not.
+        if name.endswith((" ", ".")) or "\\" in name or ":" in name:
+            return False
         try:
             python_zone(name, library)
         except (ZoneInfoNotFoundError, ValueError, OSError):
@@ -371,7 +374,7 @@ def check_command(options):
         raise ValueError("--zone all is only supported by probe")
     zones = requested_zones(options) if options.zone else None
     defaults = (options.id_col, options.ts_col, options.bad_rows) == ("id", "timestamp", "fail")
-    if (defaults and zones and not options.amount_col and not options.naive_as_utc
+    if (defaults and zones and options.amount_col is None and not options.naive_as_utc
             and not is_parquet(options.csv)):
         # The strict id,timestamp fixture reader, whatever the file is called.
         rows = [Row(key, instant, None, None) for key, instant in read_transactions(options.csv)]
@@ -403,14 +406,17 @@ def sampling_grid(options, inventory):
 
 
 def diff_rules_command(options):
-    inventory = options.zone == ["all"]
+    inventory = "all" in options.zone
+    if inventory and options.zone != ["all"]:
+        raise ValueError("--zone all must be used on its own")
     start, end, step, spacing, step_label = sampling_grid(options, inventory)
     count = probe_count(start, end, step, options.max_samples)
     old, new = open_source(options.old), open_source(options.new)
     if inventory:
         zones = len(old.names() | new.names())
         print(
-            f"tzskew: comparing {zones} zones x {count} samples (~{zones * count} total) at {step_label}",
+            f"tzskew: comparing {zones} zones x {count} samples (~{zones * count} total) at {step_label}, "
+            "then three later years for each zone whose data differs",
             file=sys.stderr,
         )
     return diff_report(options.zone, old=old, new=new, start=start, end=end, step=step,
@@ -826,6 +832,8 @@ def build_parser():
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    # argparse accepted these abbreviations of --zone until --zone-col made them ambiguous.
+    args = [re.sub(r"^--z(on?)?(?==|$)", "--zone", arg) for arg in args]
     # Keep the 0.x form 'tzskew --zone ZONE events.csv' working.
     if args and args[0] not in (*COMMANDS, *TOP_LEVEL_OPTIONS):
         args.insert(0, "check")

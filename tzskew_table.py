@@ -5,7 +5,7 @@ import re
 import sys
 from collections import Counter
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -15,6 +15,12 @@ from typing import NamedTuple
 BAD_ROWS = ("fail", "report", "ignore")
 MAX_REJECTED_ROWS = 1000
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# No IANA zone is further than this from UTC, even on local mean time. An instant closer
+# to the ends of datetime's range might have no local date.
+MAX_OFFSET = timedelta(hours=16)
+FIRST_INSTANT = datetime.min.replace(tzinfo=UTC) + MAX_OFFSET
+LAST_INSTANT = datetime.max.replace(tzinfo=UTC) - MAX_OFFSET
+MAX_AMOUNT = 10**38
 UNITS_PER_SECOND = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
 
 # Arrow gives a column with only nulls the type null.
@@ -143,14 +149,47 @@ def read_csv(path, columns):
     return lines, values
 
 
-def read_parquet(path, columns):
+def check_file_types(pa, dataset, columns, naive_as_utc):
+    """Refuse an ID or timestamp column whose files disagree on its type.
+
+    pyarrow casts every file to the first one's schema, which would silently
+    read naive timestamps as UTC, or the ID "01" as 1.
+    """
+    def kind(value_type):
+        if pa.types.is_dictionary(value_type):
+            value_type = value_type.value_type
+        if pa.types.is_timestamp(value_type):
+            if naive_as_utc:
+                return "timestamps"
+            return "timestamps without a timezone" if value_type.tz is None else "timestamps with a timezone"
+        return "strings" if str(value_type) in TEXT_TYPES else (
+            # pandas writes an integer column with a gap as floats. whole_ids() checks them.
+            "integers" if pa.types.is_integer(value_type) or pa.types.is_float64(value_type) else str(value_type))
+
+    kinds = {column: set() for column in columns}
+    for fragment in dataset.fragments:
+        schema = fragment.physical_schema
+        for column in columns:
+            index = schema.get_field_index(column)
+            if index >= 0 and not pa.types.is_null(schema.field(index).type):
+                kinds[column].add(kind(schema.field(index).type))
+    for column, found in kinds.items():
+        if len(found) > 1:
+            raise ValueError(f"Parquet files disagree on column {column!r}: {' and '.join(sorted(found))}")
+
+
+def read_parquet(path, columns, *, id_col, ts_col, naive_as_utc):
     pa = pyarrow_module()
     # Fail here on a missing path, which pyarrow would go on to try as a URI.
     path.stat()
     with arrow_errors(pa, "Parquet input"):
-        names = pa.parquet.ParquetDataset(path).schema.names
-        check_columns(names, columns, "Parquet input")
-        return pa.parquet.read_table(path, columns=columns)
+        dataset = pa.parquet.ParquetDataset(path)
+        if not dataset.fragments:
+            raise ValueError(f"No Parquet files in {path}")
+        check_columns(dataset.schema.names, columns, "Parquet input")
+        check_file_types(pa, dataset, {id_col, ts_col}, naive_as_utc)
+        # INT96 defaults to nanoseconds, where dates outside 1677-2262 wrap to wrong ones.
+        return pa.parquet.read_table(path, columns=columns, coerce_int96_timestamp_unit="us")
 
 
 def arrow_from_pandas(frame, columns, ts_col, naive_as_utc):
@@ -167,6 +206,14 @@ def arrow_from_pandas(frame, columns, ts_col, naive_as_utc):
         return pa.Table.from_pandas(frame, preserve_index=False)
 
 
+def whole_ids(values, name):
+    """Undo pandas turning an integer ID column with a gap into floats."""
+    if any(value is not None and value == value and not (abs(value) < 2**53 and value.is_integer())
+           for value in values):
+        raise ValueError(f"ID column {name!r} must hold strings or integers, not floats with fractions or above 2**53")
+    return [int(value) if value is not None and value == value else None for value in values]
+
+
 def arrow_values(table, columns, *, id_col, ts_col, zone_col):
     """Return ({column: list}, timestamp type or None when timestamps are text)."""
     pa = pyarrow_module()
@@ -179,6 +226,9 @@ def arrow_values(table, columns, *, id_col, ts_col, zone_col):
                 column = column.cast(column.type.value_type)
             kind = column.type
             text = str(kind) in TEXT_TYPES
+            if name == id_col and pa.types.is_float64(kind):
+                values[name] = whole_ids(column.to_pylist(), name)
+                continue
             if name == id_col and not (text or pa.types.is_integer(kind)):
                 raise ValueError(f"ID column {name!r} must hold strings or integers, not {kind}")
             if name == zone_col and not text:
@@ -210,7 +260,11 @@ def to_instant(value, line, ts_type, naive_as_utc):
             except NaiveTimestamp:
                 if not naive_as_utc:
                     raise
-                return parse_timestamp(value + "Z", line)
+                try:
+                    date.fromisoformat(value)
+                except ValueError:
+                    return parse_timestamp(value + "Z", line)
+                return parse_timestamp(value + "T00:00Z", line)
         except ValueError as exc:
             reason = "naive_timestamp" if isinstance(exc, NaiveTimestamp) else "invalid_timestamp"
             raise BadRow(reason, str(exc).removeprefix(f"CSV line {line} ")) from None
@@ -224,6 +278,14 @@ def to_instant(value, line, ts_type, naive_as_utc):
 
 
 def to_amount(value):
+    amount = whole_amount(value)
+    # A longer number is bad data, and Python cannot print sums of very long ones.
+    if amount is None or abs(amount) >= MAX_AMOUNT:
+        raise BadRow("invalid_amount", "requires an integer amount")
+    return amount
+
+
+def whole_amount(value):
     if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
         try:
             return int(value)
@@ -235,7 +297,7 @@ def to_amount(value):
     elif (isinstance(value, Decimal) and value.is_finite()
           or isinstance(value, float) and abs(value) < 2**53) and int(value) == value:
         return int(value)
-    raise BadRow("invalid_amount", "requires an integer amount")
+    return None
 
 
 def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_col=None,
@@ -250,7 +312,7 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
     if isinstance(data, (str, Path)):
         path = Path(data)
         if is_parquet(path):
-            table = read_parquet(path, columns)
+            table = read_parquet(path, columns, id_col=id_col, ts_col=ts_col, naive_as_utc=naive_as_utc)
         elif path.suffix.lower() == ".csv":
             label, position = "CSV line", "row"
             numbers, values = read_csv(path, columns)
@@ -283,6 +345,8 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
         if copies[key] > 1:
             raise BadRow("duplicate_id", f"has a duplicate ID {key!r}")
         instant = to_instant(timestamp, number, ts_type, naive_as_utc)
+        if not FIRST_INSTANT <= instant <= LAST_INSTANT:
+            raise BadRow("invalid_timestamp", "has a timestamp outside the supported range")
         if zone_col is not None:
             if is_blank(zone):
                 raise BadRow("null_zone", "has no timezone")
@@ -327,5 +391,5 @@ def add_input_arguments(parser):
     )
     parser.add_argument(
         "--bad-rows", choices=BAD_ROWS, default="fail",
-        help="Stop at the first bad row, or skip bad rows and report or ignore them (default: fail)",
+        help="Stop at the first bad row, or skip and list bad rows; only report makes them exit 1 (default: fail)",
     )

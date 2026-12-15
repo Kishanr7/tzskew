@@ -1,4 +1,5 @@
 import argparse
+import struct
 import sys
 import unittest
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -138,10 +139,16 @@ class CsvTests(TableTestCase):
 
     def test_naive_strings_as_utc_keep_other_checks(self):
         path = self.write("id,timestamp\nnaive,2026-11-02T07:30:00\noffset,2026-11-02T00:30:00-07:00\n"
-                          "leap,2026-12-31T23:59:60\nfine,2026-11-02T07:30:00.1234567\nday,2026-11-02\n")
+                          "leap,2026-12-31T23:59:60\nfine,2026-11-02T07:30:00.1234567\n")
         rows, report = read_rows(path, naive_as_utc=True, bad_rows="report")
         self.assertEqual([row[:2] for row in rows], [("naive", INSTANT), ("offset", INSTANT)])
-        self.assertEqual(report["by_reason"], {"invalid_timestamp": 3})
+        self.assertEqual(report["by_reason"], {"invalid_timestamp": 2})
+
+    def test_date_alone_is_midnight(self):
+        path = self.write("id,timestamp\na,2026-11-02\nb,2026-W45-1\nc,20261102T00\nd,2026W45T00\n")
+        self.assert_fails("UTC offset", path)
+        self.assertEqual([row.instant for row in read_rows(path, naive_as_utc=True)[0]],
+                         [datetime(2026, 11, 2, tzinfo=UTC)] * 4)
 
     def test_checks_each_zone_once(self):
         path = self.write("id,timestamp,zone\n" + "".join(f"{i},{GOOD},Z{i % 2}\n" for i in range(6)))
@@ -248,14 +255,14 @@ class ArrowTests(TableTestCase):
 
     def test_rejects_wrong_column_types(self):
         day = [date(2026, 11, 2)]
-        for columns, message in (({"id": [1.0]}, "'id'.*double"), ({"timestamp": day}, "'timestamp'.*date32"),
+        for columns, message in (({"id": [1.5]}, "'id'.*fractions"), ({"timestamp": day}, "'timestamp'.*date32"),
                                  ({"timestamp": [5]}, "'timestamp'.*int64"), ({"zone": [5]}, "'zone'.*int64")):
             with self.subTest(message=message):
                 self.assert_fails(message, table(**{"zone": ["UTC"], **columns}), zone_col="zone")
 
     def test_amounts(self):
         cases = [(5, 5), ("+5", 5), (Decimal("5.00"), 5), (5.0, 5), (-5.0, -5), (None, None), (True, None),
-                 (Decimal("5.01"), None), (5.5, None), (float("nan"), None), (float("inf"), None),
+                 (Decimal("5.01"), None), ("9" * 39, None), ("9" * 38, 10**38 - 1), (5.5, None), (float("nan"), None), (float("inf"), None),
                  (2.0**53, None), ("5.0", None), ("٥", None), ("5\n", None), (date(2026, 1, 1), None)]
         for value, expected in cases:
             with self.subTest(value=value):
@@ -280,6 +287,56 @@ class ArrowTests(TableTestCase):
                 path.write_bytes(data)
                 self.assert_fails("Cannot read Parquet input", path)
 
+    def test_int96_dates_outside_the_nanosecond_range(self):
+        def int96(day):
+            return struct.pack("<qi", 0, day.toordinal() + 1721425)  # Nanoseconds of day, Julian day.
+
+        path = self.directory / "spark.parquet"
+        near = datetime(2026, 11, 2)
+        pq.write_table(pa.table({"id": ["a"], "timestamp": pa.array([near], pa.timestamp("us"))}), path,
+                       use_deprecated_int96_timestamps=True, compression="none", use_dictionary=False,
+                       write_statistics=False)
+        content = path.read_bytes()
+        self.assertEqual(content.count(int96(near)), 1)
+        # pyarrow cannot write these as INT96, but Spark can.
+        for far in (datetime(1600, 1, 1), datetime(9999, 12, 31)):
+            with self.subTest(far=far):
+                path.write_bytes(content.replace(int96(near), int96(far)))
+                self.assertEqual(read_rows(path, naive_as_utc=True)[0][0].instant, far.replace(tzinfo=UTC))
+
+    def test_files_that_disagree_on_a_type(self):
+        aware, naive = stamps([0]), stamps([1], tz=None)
+        for name, (first, second), message in [
+            ("stamps", (aware, naive), "'timestamp'.*with a timezone and timestamps without"),
+            ("reversed", (naive, aware), "'timestamp'.*with a timezone and timestamps without"),
+            ("ids", (table(id=pa.array([1])), table(id=["01"])), "'id'.*integers and strings"),
+        ]:
+            with self.subTest(name=name):
+                directory = self.directory / name
+                directory.mkdir()
+                pq.write_table(first, directory / "a.parquet")
+                pq.write_table(second, directory / "b.parquet")
+                self.assert_fails(message, directory)
+        for name in ("stamps", "reversed"):
+            pq.write_table(table(id=["other"], timestamp=stamps([1], tz=None)["timestamp"]),
+                           self.directory / name / ("b.parquet" if name == "stamps" else "a.parquet"))
+            with self.subTest(name=name, naive_as_utc=True):
+                rows = read_rows(self.directory / name, naive_as_utc=True)[0]
+                self.assertEqual({row.id: row.instant.microsecond for row in rows}, {"r0": 0, "other": 1})
+        for name, columns in [("widths", ({"id": pa.array([1])}, {"id": pa.array([2], pa.int32())})),
+                              ("gap", ({"id": pa.array([1])}, {"id": [2.0]})),
+                              ("amounts", ({"id": [1], "amount": [1]}, {"id": [2], "amount": [2.0]}))]:
+            with self.subTest(name=name):
+                directory = self.directory / name
+                directory.mkdir()
+                for file, values in zip(("a.parquet", "b.parquet"), columns, strict=True):
+                    pq.write_table(table(**values), directory / file)
+                amount_col = "amount" if name == "amounts" else None
+                self.assertEqual([row.id for row in read_rows(directory, amount_col=amount_col)[0]], [1, 2])
+
+    def test_directory_without_parquet_files(self):
+        self.assert_fails("No Parquet files in", self.directory)
+
     def test_repeated_column(self):
         data = pa.Table.from_arrays([pa.array(["a"])] * 2 + [pa.array([GOOD])], ["id", "id", "timestamp"])
         path = self.directory / "events.parquet"
@@ -303,6 +360,12 @@ class PandasTests(TableTestCase):
         ))
         self.assert_fails("no column named 'when'", data, ts_col="when")
         self.assert_fails("Cannot read DataFrame", pd.DataFrame({"id": ["a", 1], "timestamp": [GOOD] * 2}))
+
+    def test_integer_ids_with_a_gap(self):
+        data = pd.DataFrame({"id": [7, None, 9], "timestamp": [GOOD] * 3})
+        rows, rejected = read_rows(data, bad_rows="report")
+        self.assertEqual([row.id for row in rows], [7, 9])
+        self.assertEqual(rejected["by_reason"], {"missing_id": 1})
 
     def test_object_datetimes(self):
         aware = INSTANT.astimezone(timezone(timedelta(hours=-7)))

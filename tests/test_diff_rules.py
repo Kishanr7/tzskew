@@ -53,7 +53,8 @@ class DiffRulesCommandTests(TestCase):
     def test_all_prints_an_estimate_and_lists_missing_zones(self):
         status, report, err = self.run_main("--zone", "all", *RANGE)
         self.assertEqual(status, 1)
-        self.assertEqual(err, "tzskew: comparing 3 zones x 48 samples (~144 total) at 60 min\n")
+        self.assertEqual(err, "tzskew: comparing 3 zones x 48 samples (~144 total) at 60 min, "
+                              "then three later years for each zone whose data differs\n")
         self.assertEqual(report["reports"][0], {"zone": "Test/Gone", "new_has_zone": False})
         self.assertEqual(report["summary"], {
             "zones": 3, "agree": 1, "disagree": 2, "postgres_unrecognized": [],
@@ -73,6 +74,7 @@ class DiffRulesCommandTests(TestCase):
             (["--zone", "/Test/Zone"], {}, "Invalid time zone name"),
             (["--zone", "Test/None"], {}, "Neither source has time zone 'Test/None'"),
             (["--zone", "all", "--zone", "Test/Zone"], {}, "must be used on its own"),
+            (["--zone", "all", "--zone", "all"], {}, "must be used on its own"),
             (["--zone", "Test/Zone", "--step-minutes", "0"], {}, "between 1 and 1440"),
             (["--zone", "Test/Zone", "--max-samples", "10"], {}, "limit 10"),
             (["--zone", "Test/Zone"], {"old": str(wheel)}, "Cannot read time zones from wheel"),

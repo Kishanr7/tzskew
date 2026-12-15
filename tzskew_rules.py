@@ -271,7 +271,7 @@ def recurrence(old_zone, new_zone, after_year, step, max_samples=MAX_PROBE_INSTA
     # Data can hold placeholders such as 9999-12-31, past which datetime has no years to scan.
     years = [year for year in range(after_year + 1, after_year + 4) if year < 9999]
     if not years:
-        return {"years_checked": [], "years_with_differences": [], "every_year": False}
+        return {"years_checked": [], "years_with_differences": [], "every_year": None}
     lengths = [date(year + 1, 1, 1) - date(year, 1, 1) for year in years]
     coarser = {}
     if -(-max(lengths) // step) > max_samples:

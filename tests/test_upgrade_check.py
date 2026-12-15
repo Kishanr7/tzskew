@@ -230,8 +230,11 @@ class UpgradeCheckTests(TestCase):
                 self.assert_error("--format csv and --out DIR must be used together", EXAMPLE, *BY_ZONE, *args)
 
     def test_date_outside_the_supported_range(self):
-        data = self.write("a,9999-12-31T23:00:00Z,Asia/Kolkata,1")
-        self.assert_error("out of range", data, *BY_ZONE)
+        data = self.write("a,9999-12-31T23:00:00Z,Asia/Kolkata,1", "b,0001-01-01T00:00:00Z,Asia/Kolkata,1",
+                          "c,2026-11-02T07:30:00Z,Asia/Kolkata,1")
+        self.assert_error("CSV line 2 has a timestamp outside the supported range", data, *BY_ZONE)
+        _, report = self.run_main(data, *BY_ZONE, "--bad-rows", "ignore")[:2]
+        self.assertEqual((report["checked"], report["rejected"]["by_reason"]), (1, {"invalid_timestamp": 2}))
 
     def test_api_takes_exactly_one_of_zone_and_zone_col(self):
         for options in ({}, {"zone": VANCOUVER, "zone_col": "zone"}):
