@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.0 (unreleased)
+
+### Added
+
+- `check` reads Parquet files and directories, including Hive partitions. Install with `tzskew[parquet]`.
+- `check --zone-col` reads each row's zone from a column. The output has the multi-zone shape, with `rows` in each report.
+- `--id-col`, `--ts-col` and `--amount-col` name the input columns. `--naive-as-utc` reads timestamps without a timezone as UTC, such as Spark's INT96 Parquet.
+- `--bad-rows report` and `--bad-rows ignore` skip bad rows and list them with a reason under `rejected`. Rejected rows set the exit code to 1 with `report` only.
+- `diff-rules` compares the offsets of two timezone database versions without PostgreSQL, and says whether the differences recur. Sources are `system`, `tzdata`, `pytz`, a directory or a wheel.
+- `upgrade-check` lists the rows that change reporting date between two timezone database versions, with daily counts and amounts. `--format csv --out DIR` writes CSV files.
+- Python functions `check_table`, `diff_rules` and `upgrade_check`. `check_table` and `upgrade_check` also accept a `pyarrow.Table` or a pandas DataFrame.
+- `docs/ci-example.yml`, a GitHub Actions workflow that tests a tzdata bump.
+
+### Changed
+
+- A directory or a `.parquet` path given to `check` is now read as Parquet. The defaults of `check` are otherwise unchanged: a plain `id,timestamp` CSV is read and reported as before.
+
 ## 0.8.2 (2026-12-11)
 
 - Match Python's blank-ID validation in PySpark for IDs made up of whitespace control characters.
