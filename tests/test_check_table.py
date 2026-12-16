@@ -114,6 +114,22 @@ class CheckTableTests(TableCase):
         self.assertEqual(run_main("check", "--zone", "UTC", str(path))[1]["checked"], 3)
         self.assert_exits_two("check", "--zone", "UTC", "--bad-rows", "report", str(path), message="Parquet")
 
+    def test_explicit_default_options_allow_extra_columns(self):
+        path = self.write(MIXED)
+        self.assert_exits_two("check", "--zone", "UTC", path, message="CSV header must be id,timestamp")
+        for option in (("--id-col", "id"), ("--ts-col", "timestamp"), ("--bad-rows", "fail")):
+            with self.subTest(option=option):
+                status, report = run_main("check", "--zone", "UTC", *option, path)
+                self.assertEqual((status, report["checked"]), (0, 5))
+                self.assertNotIn("rejected", report)
+
+    def test_zone_abbreviations_do_not_change_filenames_after_separator(self):
+        with contextlib.chdir(self.directory):
+            self.write("id,timestamp\na,2026-11-01T00:00Z\n", "--zon")
+            self.write("id,timestamp\na,2026-11-01T00:00Z\n", "--z=orders.csv")
+            self.assertEqual(run_main("baseline", "capture", "--zone", "UTC", "--", "--zon")[0], 0)
+            self.assertEqual(run_main("check", "--z", "UTC", "--", "--z=orders.csv")[0], 0)
+
     def test_abbreviations_of_zone_still_work(self):
         for flag in ("--z", "--zo", "--zon"):
             with self.subTest(flag=flag):

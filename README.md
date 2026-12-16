@@ -77,7 +77,7 @@ tzskew did help in two places. `probe` showed which zones were affected, when, a
 
 The table input, `diff-rules` and `upgrade-check` added in 0.9.0 respond to these gaps, except the missing Spark engine. They have not been through the same evaluation.
 
-You don't need tzskew if you already know the cause and can load both timezone versions yourself. A short script does the same job. Finding skipped or duplicated rows in an incremental extract needs only an anti-join on the ID.
+You don't need tzskew if you already know the cause and can load both timezone versions yourself. A short script does the same job. For an incremental extract, use an ID anti-join to find missing rows and compare counts per ID to find duplicates.
 
 ## Several reporting zones
 
@@ -128,13 +128,15 @@ These options work on `check` and `upgrade-check`:
 | --- | --- |
 | `--zone-col` | Reads each row's IANA zone from a column. Replaces `--zone`. |
 | `--id-col`, `--ts-col` | Name the ID and timestamp columns. Defaults are `id` and `timestamp`. |
-| `--amount-col` | Names a column of integer minor units. A decimal column with a fractional scale, such as `decimal(10,2)`, is refused. `check` only validates it. `upgrade-check` reports the amounts. |
+| `--amount-col` | Names a column of integer minor units. Use a different column from the timestamp. A decimal column with a fractional scale, such as `decimal(10,2)`, is refused. `check` only validates it. `upgrade-check` reports the amounts. |
 | `--naive-as-utc` | Reads timestamps without a timezone as UTC. Spark's INT96 Parquet timestamps need this. |
 | `--bad-rows` | `fail` (default) stops at the first bad row. `report` and `ignore` skip bad rows and list them. Only `report` makes the exit status **1** for them. |
 
-The input can be a `.csv` file, a `.parquet` file or a directory of Parquet files, including Hive partitions. Parquet needs the `parquet` extra. The files in a directory must agree on the types of the ID and timestamp columns. Parquet IDs can be strings or integers, and nanosecond timestamps are rounded down to microseconds. tzskew does not read Delta Lake or Iceberg metadata. It reads their directories as plain Parquet files, which can include rows the current table has replaced or fail on a metadata file, so export the current snapshot first.
+The input can be a `.csv` file, a `.parquet` file or a directory of Parquet files, including Hive partitions. Parquet needs the `parquet` extra. Selected column names must be unique in each file and their types must be compatible across files. Ambiguous columns and incompatible types stop the run with exit 2 even with `--bad-rows ignore`. Parquet IDs can be strings or integers. IDs supplied only by Hive partition keys are read as text, so `id=0001` and `id=1` stay distinct. Nanosecond timestamps are rounded down to microseconds.
 
-With none of these options, `check` reads any path that is not a directory or a `.parquet` file as a strict `id,timestamp` CSV, whatever its name. Once you set one to a non-default value, and always in `upgrade-check`, a CSV must end in `.csv` and extra columns are ignored.
+tzskew does not read Delta Lake or Iceberg metadata. It reads their directories as plain Parquet files, which can include rows the current table has replaced or fail on a metadata file, so export the current snapshot first.
+
+With none of these options, `check` reads any path that is not a directory or a `.parquet` file as a strict `id,timestamp` CSV, whatever its name. Passing any table option, including `--bad-rows fail`, selects columns by header and allows extra columns. This mode and `upgrade-check` require a `.csv` suffix for CSV input.
 
 With `--zone-col`, the output always has the multi-zone shape, even for one zone, and each report adds `rows`, the number of rows compared in that zone. `upgrade-check` always has a `rejected` section, and `check` has one with `--zone-col`, `--bad-rows report` or `--bad-rows ignore`. It holds `count`, `by_reason` and `rows`, with an entry such as `{"row": 3, "id": "txn-2", "reason": "duplicate_id"}` for each row.
 
@@ -209,7 +211,9 @@ report = upgrade_check("payments.parquet", old="tzdata", new="pytz",
                        zone_col="zone", id_col="payment_id", ts_col="paid_at")
 ```
 
-`check_table` and `upgrade_check` accept a CSV or Parquet path, a `pyarrow.Table` or a pandas DataFrame, with either `zone=` or `zone_col=`. Everything except a CSV needs the `parquet` extra. Their `bad_rows` defaults to `"report"`, unlike the commands, so check `rejected` in the result. `check_table` with `zone=` returns a single report without `summary`. It takes `dsn=` and `library=` like `check_events`. `diff_rules` accepts one zone, a list or `"all"`, and always defaults to a 15-minute step.
+`check_table` and `upgrade_check` accept a CSV or Parquet path, a `pyarrow.Table` or a pandas DataFrame, with either `zone=` or `zone_col=`. Everything except a CSV needs the `parquet` extra. Their `bad_rows` defaults to `"report"`, unlike the commands, so check `rejected` in the result. `check_table` with `zone=` returns a single report without `summary`. It takes `dsn=` and `library=` like `check_events`.
+
+`diff_rules` accepts one zone, a list or `"all"`, and always defaults to a 15-minute step. Pass `datetime.date` values for `start` and `end`. The range runs from midnight UTC on the start date up to midnight UTC on the end date, exclusive. Passing a `datetime.datetime` raises `ValueError`.
 
 ## Reproduce a reporting-day mismatch
 
@@ -315,7 +319,7 @@ You run the download. tzskew never downloads or installs anything. The report, t
 
 `--old` and `--new` each take `tzdata` or `pytz` (the data in the installed package), `system` (the first existing directory in Python's `zoneinfo.TZPATH`), a directory of compiled zone files such as `/usr/share/zoneinfo`, or a tzdata or pytz wheel.
 
-Repeat `--zone` for several zones, or use `--zone all` for every zone in either source, at a 60-minute step by default. Debian keeps old names such as `US/Eastern` in a separate `tzdata-legacy` package, so against a Debian `/usr/share/zoneinfo` without it `all` reports them as missing. The grid options are the same as for `probe`.
+Repeat `--zone` for several zones, or use `--zone all` for an inventory of both sources, at a 60-minute step by default. The inventory omits the placeholder `Factory`. You can request it explicitly if the source includes it. Debian keeps old names such as `US/Eastern` in a separate `tzdata-legacy` package, so against a Debian `/usr/share/zoneinfo` without it `all` reports them as missing. The grid options are the same as for `probe`.
 
 `recurrence` says which of the three calendar years after the year of the last sample also differ. It does not affect the exit code. If a year would need more than `--max-samples` samples, it is scanned at a coarser step, reported as `recurrence.step_seconds`.
 
@@ -350,6 +354,8 @@ The report also has:
 - `rejected`: the rows that were skipped, as in `check`. A `--zone-col` zone must exist in both sources, or its rows are rejected as `unknown_zone`. A `--zone` missing from either source exits **2**.
 
 For files you can load elsewhere, add `--format csv --out tz-report`. This writes `moved_rows.csv`, `daily_impact.csv` and, if rows were rejected, `rejected_rows.csv`, which lists at most 1,000 rows like the JSON. Standard output keeps the JSON without the moved and rejected rows. tzskew refuses to overwrite files from an earlier run.
+
+CSV reports preserve transaction IDs exactly. Spreadsheet software may interpret IDs beginning with `=`, `+`, `-` or `@` as formulas. For untrusted data, use the spreadsheet's import wizard and set the ID column to **Text** before loading the file.
 
 ## Compare reporting dates before and after an upgrade
 

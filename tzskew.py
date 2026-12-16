@@ -373,7 +373,8 @@ def check_command(options):
     if "all" in (options.zone or ()):
         raise ValueError("--zone all is only supported by probe")
     zones = requested_zones(options) if options.zone else None
-    defaults = (options.id_col, options.ts_col, options.bad_rows) == ("id", "timestamp", "fail")
+    defaults = (options.id_col, options.ts_col, options.bad_rows) == (None, None, None)
+    bad_rows = options.bad_rows or "fail"
     if (defaults and zones and options.amount_col is None and not options.naive_as_utc
             and not is_parquet(options.csv)):
         # The strict id,timestamp fixture reader, whatever the file is called.
@@ -381,11 +382,12 @@ def check_command(options):
         rejected = None
     else:
         rows, rejected = read_rows(
-            options.csv, id_col=options.id_col, ts_col=options.ts_col, zone_col=options.zone_col,
+            options.csv, id_col="id" if options.id_col is None else options.id_col,
+            ts_col="timestamp" if options.ts_col is None else options.ts_col, zone_col=options.zone_col,
             amount_col=options.amount_col, naive_as_utc=options.naive_as_utc,
-            bad_rows=options.bad_rows, zone_exists=zone_lookup(options.python_engine),
+            bad_rows=bad_rows, zone_exists=zone_lookup(options.python_engine),
         )
-    return check_rows(rows, rejected, zones, options.bad_rows, database_dsn(), options.python_engine)
+    return check_rows(rows, rejected, zones, bad_rows, database_dsn(), options.python_engine)
 
 
 def sampling_grid(options, inventory):
@@ -749,7 +751,9 @@ def build_parser():
         description="Compare the reporting dates Python and PostgreSQL give a CSV or Parquet file of transactions.",
     )
     add_data_arguments(check, "IANA reporting timezone; repeat to check several zones")
-    check.set_defaults(handler=check_command)
+    # An explicit table option opts out of the strict legacy CSV reader, even
+    # when the caller spells out the default value.
+    check.set_defaults(handler=check_command, id_col=None, ts_col=None, bad_rows=None)
     python_engine_help = "Python timezone library to compare (default: zoneinfo)"
     check.add_argument(
         "--python-engine", choices=PYTHON_LIBRARIES, default="zoneinfo", help=python_engine_help
@@ -836,7 +840,10 @@ def build_parser():
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     # argparse accepted these abbreviations of --zone until --zone-col made them ambiguous.
-    args = [re.sub(r"^--z(on?)?(?==|$)", "--zone", arg) for arg in args]
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        args[index] = re.sub(r"^--z(on?)?(?==|$)", "--zone", arg)
     # Keep the 0.x form 'tzskew --zone ZONE events.csv' working.
     if args and args[0] not in (*COMMANDS, *TOP_LEVEL_OPTIONS):
         args.insert(0, "check")
@@ -852,7 +859,8 @@ def main(argv=None):
     except psycopg.Error as exc:
         parser.exit(2, f"tzskew: {postgres_error_message(exc, os.environ.get('TZSKEW_DSN', ''))}\n")
     except (OSError, ValueError, OverflowError, csv.Error) as exc:
-        parser.exit(2, f"tzskew: {exc}\n")
+        message = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda m: repr(m[0])[1:-1], str(exc))
+        parser.exit(2, f"tzskew: {message}\n")
 
     json.dump(report, sys.stdout, indent=2)
     print()

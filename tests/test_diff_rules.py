@@ -79,6 +79,7 @@ class DiffRulesCommandTests(TestCase):
             (["--zone", "Test/Zone", "--max-samples", "10"], {}, "limit 10"),
             (["--zone", "Test/Zone"], {"old": str(wheel)}, "Cannot read time zones from wheel"),
             (["--zone", "Test/Zone"], {"new": "2025.2"}, "Time zone source not found: 2025.2"),
+            (["--zone", "Test/Zone"], {"new": "missing\npath\rname"}, r"missing\npath\rname"),
         ]:
             with self.subTest(args=args, sources=sources):
                 status, report, err = self.run_main(*RANGE, *args, **sources)
