@@ -218,6 +218,18 @@ class DiffTests(RulesTestCase):
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 rules.diff_rules(zones, old=source, new=source, **{**DAY, **options})
 
+    def test_datetime_bounds_are_not_silently_sampled_from_midnight(self):
+        old = self.zones("old", {"Test/Zone": PACIFIC})
+        new = self.zones("new", {"Test/Zone": "MST7"})
+        noon = datetime(2026, 11, 1, 12)
+        with self.assertRaisesRegex(ValueError, "date"):
+            rules.diff_rules("Test/Zone", old=old, new=new, start=noon, end=noon + HOUR)
+        for bound in ("start", "end"):
+            for tz in (None, UTC):
+                options = {**WINTER, bound: datetime(2026, 11, 1, 12, tzinfo=tz)}
+                with self.subTest(bound=bound, tz=tz), self.assertRaisesRegex(ValueError, "date"):
+                    rules.diff_rules("Test/Zone", old=old, new=new, **options)
+
     def test_default_range_is_731_days_from_today(self):
         source = self.zones("old", {"UTC": "UTC0"})
         report = rules.diff_rules("UTC", old=source, new=source)
@@ -250,6 +262,8 @@ class SourceTests(RulesTestCase):
         for source in sources:
             with self.subTest(source.label):
                 self.assertEqual(source.names(), set(real))
+                self.assertEqual(source.zone("Factory").key, "Factory")
+                self.assertEqual(rules.diff_rules("Factory", old=source, new=source, **DAY)["differences"], [])
                 self.assertEqual(source.zone("UTC").key, "UTC")
                 self.assertIs(source.zone("UTC"), source.zone("UTC"))
                 # A folder, a text file, and a name that only a case-blind file system would find.

@@ -149,8 +149,8 @@ def read_csv(path, columns):
     return lines, values
 
 
-def check_file_types(pa, dataset, columns, naive_as_utc):
-    """Refuse an ID or timestamp column whose files disagree on its type.
+def check_file_types(pa, dataset, columns, amount_col, naive_as_utc):
+    """Validate selected fields before Arrow coerces them to the first file's schema.
 
     pyarrow casts every file to the first one's schema, which would silently
     read naive timestamps as UTC, or the ID "01" as 1.
@@ -163,16 +163,33 @@ def check_file_types(pa, dataset, columns, naive_as_utc):
                 return "timestamps"
             return "timestamps without a timezone" if value_type.tz is None else "timestamps with a timezone"
         return "strings" if str(value_type) in TEXT_TYPES else (
-            # pandas writes an integer column with a gap as floats. whole_ids() checks them.
+            # pandas writes integer columns with gaps as doubles.
             "integers" if pa.types.is_integer(value_type) or pa.types.is_float64(value_type) else str(value_type))
 
     kinds = {column: set() for column in columns}
     for fragment in dataset.fragments:
         schema = fragment.physical_schema
         for column in columns:
-            index = schema.get_field_index(column)
-            if index >= 0 and not pa.types.is_null(schema.field(index).type):
-                kinds[column].add(kind(schema.field(index).type))
+            indices = schema.get_all_field_indices(column)
+            if len(indices) > 1:
+                raise ValueError(f"Parquet input has more than one column named {column!r}")
+            if not indices:  # A Hive partition key need not exist in the file.
+                continue
+            physical = schema.field(indices[0]).type
+            if column == amount_col:
+                check_amount_type(pa, column, physical)
+            if pa.types.is_null(physical):
+                continue
+            kinds[column].add(kind(physical))
+            # A double cast to an integer loses the evidence that it may already
+            # have been rounded. Check that boundary before the cast, in mixed
+            # integer/double datasets only. Arrow rejects fractional casts.
+            if pa.types.is_float64(physical) and pa.types.is_integer(dataset.schema.field(column).type):
+                import pyarrow.compute as pc
+                values = fragment.to_table(columns=[column]).column(column)
+                maximum = pc.max(pc.abs(values)).as_py()
+                if maximum is not None and maximum >= 2**53:
+                    raise ValueError(f"Column {column!r} contains a float at or beyond 2**53")
     for column, found in kinds.items():
         if len(found) > 1:
             raise ValueError(f"Parquet files disagree on column {column!r}: {' and '.join(sorted(found))}")
@@ -189,7 +206,7 @@ def check_amount_type(pa, name, kind):
         )
 
 
-def read_parquet(path, columns, *, id_col, ts_col, amount_col, naive_as_utc):
+def read_parquet(path, columns, *, id_col, amount_col, naive_as_utc):
     pa = pyarrow_module()
     # Fail here on a missing path, which pyarrow would go on to try as a URI.
     path.stat()
@@ -198,15 +215,17 @@ def read_parquet(path, columns, *, id_col, ts_col, amount_col, naive_as_utc):
         if not dataset.fragments:
             raise ValueError(f"No Parquet files in {path}")
         check_columns(dataset.schema.names, columns, "Parquet input")
-        check_file_types(pa, dataset, {id_col, ts_col}, naive_as_utc)
-        if amount_col is not None:
-            # Every file, because pyarrow casts later ones to the first file's type.
-            for fragment in dataset.fragments:
-                schema = fragment.physical_schema
-                if amount_col in schema.names:
-                    check_amount_type(pa, amount_col, schema.field(amount_col).type)
+        check_file_types(pa, dataset, columns, amount_col, naive_as_utc)
+        partitioning = "hive"
+        if not any(id_col in part.physical_schema.names for part in dataset.fragments):
+            # Hive inference turns id=0001 and id=1 into the same integer.
+            # Decode the original directory labels as text, including escaped zones.
+            import pyarrow.dataset as ds
+            fields = [(name, pa.string()) for name in dataset.partitioning.schema.names]
+            partitioning = ds.partitioning(pa.schema(fields), flavor="hive")
         # INT96 defaults to nanoseconds, where dates outside 1677-2262 wrap to wrong ones.
-        return pa.parquet.read_table(path, columns=columns, coerce_int96_timestamp_unit="us")
+        return pa.parquet.read_table(path, columns=columns, partitioning=partitioning,
+                                     coerce_int96_timestamp_unit="us")
 
 
 def arrow_from_pandas(frame, columns, ts_col, naive_as_utc):
@@ -324,6 +343,8 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
     """Return (rows, rejected) from a CSV or Parquet path, a pyarrow Table or a pandas DataFrame."""
     if bad_rows not in BAD_ROWS:
         raise ValueError(f"bad_rows must be one of {', '.join(BAD_ROWS)}, not {bad_rows!r}")
+    if amount_col is not None and amount_col == ts_col:
+        raise ValueError("Timestamp and amount must use different columns")
     columns = list(dict.fromkeys(
         column for column in (id_col, ts_col, zone_col, amount_col) if column is not None
     ))
@@ -331,7 +352,7 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
     if isinstance(data, (str, Path)):
         path = Path(data)
         if is_parquet(path):
-            table = read_parquet(path, columns, id_col=id_col, ts_col=ts_col, amount_col=amount_col,
+            table = read_parquet(path, columns, id_col=id_col, amount_col=amount_col,
                                  naive_as_utc=naive_as_utc)
         elif path.suffix.lower() == ".csv":
             label, position = "CSV line", "row"

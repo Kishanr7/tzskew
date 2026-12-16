@@ -213,6 +213,15 @@ class ArrowTests(TableTestCase):
                 self.assertEqual(read_rows(source, bad_rows="report", **OPTIONS),
                                  (MIXED_ROWS, rejected("row_index", 0)))
 
+    def test_hive_id_partitions_keep_original_spelling(self):
+        for key in ("0001", "1", "2"):
+            folder = self.directory / f"id={key}" / "zone=America%2FVancouver"
+            folder.mkdir(parents=True)
+            pq.write_table(pa.table({"timestamp": [GOOD]}), folder / "part.parquet")
+        rows, rejected = read_rows(self.directory, zone_col="zone", bad_rows="report")
+        self.assertEqual(rejected["count"], 0)
+        self.assertEqual({r.id: r.zone for r in rows}, dict.fromkeys(("0001", "1", "2"), VANCOUVER))
+
     def test_zone_as_partition_key(self):
         for key, folder in (("a", "zone=America%2FVancouver"), ("b", "zone=Asia%2FTokyo"),
                             ("c", "zone=__HIVE_DEFAULT_PARTITION__")):
@@ -359,6 +368,25 @@ class ArrowTests(TableTestCase):
                     pq.write_table(table(**values), directory / file)
                 amount_col = "amount" if name == "amounts" else None
                 self.assertEqual([row.id for row in read_rows(directory, amount_col=amount_col)[0]], [1, 2])
+
+    def test_mixed_amount_types_cannot_turn_into_cents(self):
+        cents = table(amount=[12])
+        for value in (True, INSTANT):
+            other = table(id=["b"], amount=[value])
+            for first in (True, False):
+                with self.subTest(value=value, first=first):
+                    pq.write_table(other if first else cents, self.directory / "a.parquet")
+                    pq.write_table(cents if first else other, self.directory / "b.parquet")
+                    self.assert_fails("disagree on column 'amount'", self.directory,
+                                      amount_col="amount", bad_rows="ignore")
+
+    def test_integer_first_file_cannot_hide_unsafe_floats(self):
+        pq.write_table(table(id=[1], amount=[1]), self.directory / "a.parquet")
+        for column in ("id", "amount"):
+            with self.subTest(column=column):
+                values = {"id": [2], "amount": [2], column: [float(2**53)]}
+                pq.write_table(table(**values), self.directory / "b.parquet")
+                self.assert_fails(r"2\*\*53", self.directory, amount_col="amount")
 
     def test_directory_without_parquet_files(self):
         self.assert_fails("No Parquet files in", self.directory)

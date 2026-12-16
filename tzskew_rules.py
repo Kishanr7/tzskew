@@ -14,7 +14,7 @@ MAX_PROBE_INSTANTS = 500_000
 PACKAGES = ("tzdata", "pytz")
 
 # Top-level entries that are not zones of their own. right/ counts leap seconds.
-NOT_ZONES = {"localtime", "posixrules", "Factory", "posix", "right"}
+NOT_ZONES = {"localtime", "posixrules", "posix", "right"}
 
 
 def system_tz_version(directory):
@@ -53,7 +53,8 @@ class Source:
         self._zones = {}
 
     def names(self):
-        return set(self.data)
+        """Inventory excludes Factory, which remains available by explicit name."""
+        return self.data.keys() - {"Factory"}
 
     def zone(self, name):
         """Return the ZoneInfo for ``name``, or None if this source lacks it."""
@@ -299,6 +300,9 @@ def recurrence(old_zone, new_zone, after_year, step, max_samples=MAX_PROBE_INSTA
 def diff_report(zones, *, old, new, start=None, end=None, step=timedelta(minutes=15),
                 max_samples=MAX_PROBE_INSTANTS, spacing=None):
     """Return (report, exit status). ``spacing`` replaces the step_minutes or step_seconds entry."""
+    for name, bound in (("start", start), ("end", end)):
+        if bound is not None and (not isinstance(bound, date) or isinstance(bound, datetime)):
+            raise ValueError(f"{name} must be a date without a time")
     start = start or datetime.now(UTC).date()
     end = end or start + timedelta(days=731)
     count = probe_count(start, end, step, max_samples)
@@ -343,6 +347,6 @@ def diff_report(zones, *, old, new, start=None, end=None, step=timedelta(minutes
 
 def diff_rules(zones, *, old, new, start=None, end=None, step=timedelta(minutes=15),
                max_samples=MAX_PROBE_INSTANTS):
-    """Compare the offsets two timezone sources give one zone, several, or "all"."""
+    """Compare offsets for one zone, several, or "all". Use dates for the UTC bounds."""
     return diff_report(zones, old=old, new=new, start=start, end=end, step=step,
                        max_samples=max_samples)[0]

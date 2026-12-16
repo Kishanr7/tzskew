@@ -236,10 +236,47 @@ class UpgradeCheckTests(TestCase):
         _, report = self.run_main(data, *BY_ZONE, "--bad-rows", "ignore")[:2]
         self.assertEqual((report["checked"], report["rejected"]["by_reason"]), (1, {"invalid_timestamp": 2}))
 
+    def test_factory_is_available_as_a_row_zone(self):
+        source = str(write_zones(self.root / "factory", {"Factory": "UTC0", "UTC": "UTC0"}))
+        data = self.write("a,2026-11-02T07:30:00Z,Factory,10")
+        status, report, err = self.run_main(data, *BY_ZONE, old=source, new=source)
+        self.assertEqual((status, report["checked"], err), (0, 1, ""))
+
     def test_api_takes_exactly_one_of_zone_and_zone_col(self):
         for options in ({}, {"zone": VANCOUVER, "zone_col": "zone"}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "exactly one"):
                 self.api(EXAMPLE, **options)
+
+    @unittest.skipUnless(pa, "pyarrow is not installed")
+    def test_ambiguous_fields_in_any_fragment_stop_the_gate(self):
+        folder = self.root / "parts"
+        folder.mkdir()
+        later = datetime(2026, 11, 2, 10, 30, tzinfo=UTC)
+        moved = later.replace(hour=7)
+
+        def part(key):
+            return pa.table({"id": [key], "timestamp": [later], "zone": [VANCOUVER], "amount_minor": [12]})
+
+        for field, value in (("timestamp", moved), ("amount_minor", 25), ("zone", "Asia/Kolkata"), ("id", "c")):
+            duplicate = part("b").append_column(field, pa.array([value]))
+            for first in (True, False):
+                with self.subTest(field=field, first=first):
+                    pq.write_table(duplicate if first else part("a"), folder / "a.parquet")
+                    pq.write_table(part("a") if first else duplicate, folder / "b.parquet")
+                    out = self.root / f"result-{field}-{first}"
+                    # Arrow itself may reject duplicate names in the first file during discovery.
+                    self.assert_error("Parquet input", folder, *BY_ZONE, *AMOUNTS,
+                                      "--bad-rows", "ignore", "--format", "csv", "--out", str(out))
+                    self.assertFalse(out.exists())
+
+    @unittest.skipUnless(pa, "pyarrow is not installed")
+    def test_timestamp_cannot_double_as_money(self):
+        data = pa.table({"id": ["a"], "at": [datetime(2026, 11, 2, 7, 30, tzinfo=UTC)]})
+        path = self.root / "data.parquet"
+        pq.write_table(data, path)
+        self.assert_error("different columns", path, "--zone", VANCOUVER, "--ts-col", "at", "--amount-col", "at")
+        with self.assertRaisesRegex(ValueError, "different columns"):
+            self.api(data, zone=VANCOUVER, ts_col="at", amount_col="at")
 
     @unittest.skipUnless(pa, "pyarrow is not installed")
     def test_parquet(self):

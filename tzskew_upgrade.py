@@ -34,7 +34,7 @@ def upgrade_check(data, *, old, new, zone: str | None = None, zone_col: str | No
             if source.zone(zone) is None:
                 raise ValueError(f"The {side} source {source.label} has no time zone {zone!r}")
     # Look names up without loading them, so a corrupt zone stays an error and not an unknown zone.
-    known = old.names() & new.names()
+    known = old.data.keys() & new.data.keys()
     rows, rejected = read_rows(
         data, id_col=id_col, ts_col=ts_col, zone_col=zone_col, amount_col=amount_col,
         naive_as_utc=naive_as_utc, bad_rows=bad_rows, zone_exists=known.__contains__,
