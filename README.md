@@ -319,7 +319,9 @@ You run the download. tzskew never downloads or installs anything. The report, t
 
 `--old` and `--new` each take `tzdata` or `pytz` (the data in the installed package), `system` (the first existing directory in Python's `zoneinfo.TZPATH`), a directory of compiled zone files such as `/usr/share/zoneinfo`, or a tzdata or pytz wheel.
 
-Repeat `--zone` for several zones, or use `--zone all` for an inventory of both sources, at a 60-minute step by default. The inventory omits the placeholder `Factory`. You can request it explicitly if the source includes it. Debian keeps old names such as `US/Eastern` in a separate `tzdata-legacy` package, so against a Debian `/usr/share/zoneinfo` without it `all` reports them as missing. The grid options are the same as for `probe`.
+Repeat `--zone` for several zones, or use `--zone all` for an inventory of both sources, at a 60-minute step by default. The inventory omits the placeholder `Factory`. You can request it explicitly if the source includes it. If neither source has an eligible zone, `diff-rules --zone all` exits 2 and `diff_rules("all", ...)` raises `ValueError`.
+
+Debian keeps old names such as `US/Eastern` in a separate `tzdata-legacy` package, so against a Debian `/usr/share/zoneinfo` without it `all` reports them as missing. The grid options are the same as for `probe`.
 
 `recurrence` says which of the three calendar years after the year of the last sample also differ. It does not affect the exit code. If a year would need more than `--max-samples` samples, it is scanned at a coarser step, reported as `recurrence.step_seconds`.
 

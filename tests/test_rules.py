@@ -174,6 +174,15 @@ class DiffTests(RulesTestCase):
         report, status = rules.diff_report("all", old=source, new=source, **DAY)
         self.assertEqual((report["zones"], report["summary"]["agree"], status), (["UTC"], 1, 0))
 
+    def test_all_requires_at_least_one_eligible_zone_across_both_sources(self):
+        factory = self.zones("factory", {"Factory": "UTC0"})
+        with self.assertRaisesRegex(ValueError, "No eligible time zones"):
+            rules.diff_rules("all", old=factory, new=factory, **DAY)
+        utc = self.zones("utc", {"UTC": "UTC0"})
+        report, status = rules.diff_report("all", old=factory, new=utc, **DAY)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["reports"], [{"zone": "UTC", "old_has_zone": False}])
+
     def test_step_label(self):
         source = rules.open_source(self.zones("old", {"UTC": "UTC0"}))
 

@@ -61,6 +61,15 @@ class DiffRulesCommandTests(TestCase):
             "python_unrecognized": [], "disagreeing": ["Test/Gone", "Test/Zone"],
         })
 
+    def test_empty_inventory_exits_two_without_estimate(self):
+        root = Path(self.old).parent
+        old = str(write_zones(root / "factory-old", {"Factory": "UTC0"}))
+        new = str(write_zones(root / "factory-new", {"Factory": "MST7"}))
+        status, report, err = self.run_main("--zone", "all", *RANGE, old=old, new=new)
+        self.assertEqual((status, report, err), (2, None, "tzskew: No eligible time zones for --zone all\n"))
+        status, report, err = self.run_main("--zone", "Factory", *RANGE, old=old, new=new)
+        self.assertEqual((status, report["zone"], err), (1, "Factory", ""))
+
     def test_seconds_stay_seconds(self):
         report = self.run_main("--zone", "Test/Zone", *RANGE, "--step-seconds", "900")[1]
         self.assertEqual(report["step_seconds"], 900)

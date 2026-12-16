@@ -23,7 +23,7 @@ import psycopg.conninfo
 from tzskew_dates import compare_dates, compare_spark_dates
 from tzskew_rules import (
     MAX_PROBE_INSTANTS, combine_reports, diff_report, diff_rules, format_offset, iter_probe_instants,
-    last_sample_year, open_source, probe_count, recurrence_grid, summarize_spans, system_tz_version,
+    inventory_names, last_sample_year, open_source, probe_count, recurrence_grid, summarize_spans, system_tz_version,
 )
 from tzskew_table import Row, add_input_arguments, is_parquet, parse_timestamp, read_rows
 from tzskew_upgrade import check_output_directory, upgrade_check, write_csv_report
@@ -415,7 +415,7 @@ def diff_rules_command(options):
     count = probe_count(start, end, step, options.max_samples)
     old, new = open_source(options.old), open_source(options.new)
     if inventory:
-        zones = len(old.names() | new.names())
+        zones = len(inventory_names(old, new))
         differing = sum(old.data[name] != new.data[name] for name in old.names() & new.names())
         later = sum(recurrence_grid(last_sample_year(start, step, count), step, options.max_samples)[1].values())
         print(

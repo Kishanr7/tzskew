@@ -297,6 +297,14 @@ def recurrence(old_zone, new_zone, after_year, step, max_samples=MAX_PROBE_INSTA
             "every_year": differing == list(counts) if counts else None, **coarser}
 
 
+def inventory_names(old, new):
+    """An empty inventory must not count as agreement between sources."""
+    names = old.names() | new.names()
+    if not names:
+        raise ValueError("No eligible time zones for --zone all")
+    return names
+
+
 def diff_report(zones, *, old, new, start=None, end=None, step=timedelta(minutes=15),
                 max_samples=MAX_PROBE_INSTANTS, spacing=None):
     """Return (report, exit status). ``spacing`` replaces the step_minutes or step_seconds entry."""
@@ -320,7 +328,7 @@ def diff_report(zones, *, old, new, start=None, end=None, step=timedelta(minutes
         raise ValueError("--zone all must be used on its own")
     old, new = (side if isinstance(side, Source) else open_source(side) for side in (old, new))
     if inventory:
-        zones = sorted(old.names() | new.names())
+        zones = sorted(inventory_names(old, new))
     # Load every zone first, so a bad name or file fails before any sampling.
     pairs = {name: (old.zone(name), new.zone(name)) for name in zones}
     for name, pair in pairs.items():

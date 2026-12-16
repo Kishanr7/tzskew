@@ -19,7 +19,7 @@
 
 - Explicit table options select CSV columns by name, even when set to their defaults.
 - Parquet input rejects ambiguous fields and incompatible types before conversion. Hive partition IDs retain leading zeros.
-- `diff_rules` requires date-only bounds. An explicit `Factory` lookup works when the source provides it.
+- `diff_rules` requires date-only bounds. An explicit `Factory` lookup works when the source provides it. `diff-rules --zone all` exits 2 if neither source has an eligible zone.
 - A directory or a `.parquet` path given to `check` is now read as Parquet. The defaults of `check` are otherwise unchanged: a plain `id,timestamp` CSV is read and reported as before.
 
 ## 0.8.2 (2026-12-11)
