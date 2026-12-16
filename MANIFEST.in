@@ -1,3 +1,4 @@
 # The tests read the example fixtures, so ship them in the sdist.
-include examples/vancouver.csv examples/vancouver-amounts.csv
+include examples/vancouver.csv examples/vancouver-amounts.csv examples/vancouver-zones.csv
+include tests/tzif.py
 include CHANGELOG.md

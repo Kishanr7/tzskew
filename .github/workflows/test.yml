@@ -62,7 +62,7 @@ jobs:
           EOF
           pgbouncer -d "$RUNNER_TEMP/pgbouncer.ini"
           pgbouncer --version
-      - run: python -m pip install . tzdata==2025.2 pytz==2025.2 pyspark==${{ matrix.pyspark }}
+      - run: python -m pip install . tzdata==2025.2 pytz==2025.2 pyspark==${{ matrix.pyspark }} pyarrow==26.0.1
       - run: python -m unittest discover -s tests -v
       - name: Show the PgBouncer log
         if: failure()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tzskew"
-version = "0.8.2"
+version = "0.9.0"
 description = "Check timezone-rule skew and compare business dates across Python, PostgreSQL and PySpark pipelines"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,7 @@ license-files = ["LICENSE"]
 dependencies = ["psycopg[binary]>=3.2,<4", "tzdata; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
+parquet = ["pyarrow>=15"]
 pytz = ["pytz"]
 spark = ["pyspark>=3.5,<5"]
 
@@ -25,4 +26,4 @@ Repository = "https://github.com/Kishanr7/tzskew"
 tzskew = "tzskew:main"
 
 [tool.setuptools]
-py-modules = ["tzskew", "tzskew_dates"]
+py-modules = ["tzskew", "tzskew_dates", "tzskew_rules", "tzskew_table", "tzskew_upgrade"]

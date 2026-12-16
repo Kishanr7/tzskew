@@ -121,7 +121,7 @@ class CliTests(TestCase):
     def test_help_lists_every_command(self):
         result = run_args("--help")
         self.assertEqual(result.returncode, 0)
-        for command in ("check", "probe", "baseline"):
+        for command in ("check", "probe", "baseline", "diff-rules", "upgrade-check"):
             self.assertIn(command, result.stdout)
 
     def test_check_command_and_legacy_form_behave_the_same(self):

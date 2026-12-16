@@ -11,7 +11,7 @@ import zoneinfo
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import closing, contextmanager, nullcontext
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from importlib import metadata
 from itertools import islice
 from pathlib import Path
@@ -21,13 +21,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import psycopg
 import psycopg.conninfo
 from tzskew_dates import compare_dates, compare_spark_dates
+from tzskew_rules import (
+    MAX_PROBE_INSTANTS, combine_reports, diff_report, diff_rules, format_offset, iter_probe_instants,
+    inventory_names, last_sample_year, open_source, probe_count, recurrence_grid, summarize_spans, system_tz_version,
+)
+from tzskew_table import Row, add_input_arguments, is_parquet, parse_timestamp, read_rows
+from tzskew_upgrade import check_output_directory, upgrade_check, write_csv_report
 
 
 BATCH_SIZE = 1000
-MAX_PROBE_INSTANTS = 500_000
-
-# Calendar and ISO week dates accepted by datetime.fromisoformat().
-ISO_DATE_PREFIX = re.compile(r"^[0-9]{4}(?:-?W[0-9]{2}(?:-?[0-9])?|-?[0-9]{2}-?[0-9]{2}).", re.S)
 
 # Keep the order of the CSV intact and bind all user inputs as values.
 # to_char gives YYYY-MM-DD whatever the server's DateStyle.
@@ -67,52 +69,6 @@ def csv_records(path, headers):
         raise ValueError("CSV must contain at least one row")
 
 
-def parse_timestamp(text, line):
-    """Parse an ISO 8601 timestamp with a UTC offset and return it in UTC."""
-    try:
-        instant = datetime.fromisoformat(text)
-    except ValueError:
-        if re.search(r"[T ]\d{2}:\d{2}:60(?![0-9])", text):
-            raise ValueError(
-                f"CSV line {line} has a leap second (:60), which Python datetimes "
-                "cannot represent. Use :59 or the following second."
-            ) from None
-        raise ValueError(f"CSV line {line} requires an ISO 8601 timestamp") from None
-    if instant.utcoffset() is None:
-        raise ValueError(
-            f"CSV line {line} requires a timestamp with a UTC offset, such as Z or -07:00"
-        )
-    # fromisoformat can truncate fractions, treat fractional hours as seconds,
-    # and carry invalid offset minutes into the preceding hour.
-    clock = ISO_DATE_PREFIX.sub("", text, count=1).removesuffix("Z")
-    wall_time, *offset_parts = re.split(r"([+-])", clock, maxsplit=1)
-
-    def clock_fields(part):
-        digits, _, fraction = part.replace(":", "").replace(",", ".").partition(".")
-        if fraction and len(digits) != 6:
-            raise ValueError(f"CSV line {line} requires fractions to follow whole seconds")
-        if fraction[6:].strip("0"):
-            raise ValueError(f"CSV line {line} exceeds microsecond precision")
-        return digits.ljust(6, "0"), fraction
-
-    clock_fields(wall_time)
-    offset = instant.utcoffset()
-    if offset_parts:
-        sign, offset_text = offset_parts
-        digits, fraction = clock_fields(offset_text)
-        if int(digits[2:4]) >= 60 or int(digits[4:6]) >= 60:
-            raise ValueError(f"CSV line {line} has an invalid UTC offset")
-        # Some supported Python versions discard fractional offsets below 1s.
-        if digits == "000000" and fraction:
-            offset = timedelta(microseconds=int(fraction[:6].ljust(6, "0")))
-            if sign == "-":
-                offset = -offset
-    try:
-        return instant.replace(tzinfo=UTC) - offset
-    except OverflowError:
-        raise ValueError(f"CSV line {line} has a timestamp outside the supported range") from None
-
-
 def read_events(path, *, include_amounts=False):
     headers = [["id", "timestamp"]]
     if include_amounts:
@@ -130,19 +86,6 @@ def read_events(path, *, include_amounts=False):
 def read_transactions(path):
     with closing(csv_records(path, [["id", "timestamp"]])) as records:
         return [(key, parse_timestamp(timestamp, line)) for line, (key, timestamp) in records]
-
-
-def system_tz_version(directory):
-    """Return the IANA release of a system timezone directory, if it records one."""
-    for name, pattern in (("tzdata.zi", r"# version (\S+)"), ("+VERSION", r"(\S+)")):
-        try:
-            with open(os.path.join(directory, name), encoding="utf-8") as stream:
-                match = re.match(pattern, stream.readline())
-        except (OSError, UnicodeDecodeError):
-            continue
-        if match:
-            return match.group(1)
-    return None
 
 
 def python_environment(key):
@@ -339,30 +282,72 @@ def check_events(events: Iterable[tuple[str, datetime]], *, zone: str,
         raise RuntimeError(postgres_error_message(exc, connection_string)) from None
 
 
-def format_offset(seconds):
-    sign = "-" if seconds < 0 else "+"
-    hours, rest = divmod(abs(seconds), 3600)
-    minutes, seconds = divmod(rest, 60)
-    return f"{sign}{hours:02}:{minutes:02}" + (f":{seconds:02}" if seconds else "")
+def zone_lookup(library):
+    """Return a test for whether the selected Python library knows a zone name."""
+    if library == "pytz":
+        pytz_module()  # Report a missing package once, not as an unknown zone per row.
+
+    def exists(name):
+        # Windows opens these as if they were spelled correctly. PostgreSQL would not.
+        if name.endswith((" ", ".")) or "\\" in name or ":" in name:
+            return False
+        try:
+            python_zone(name, library)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            return False
+        return True
+    return exists
 
 
-def probe_count(start, end, step, max_samples):
-    if end <= start:
-        raise ValueError("--end must be after --start")
-    if step <= timedelta(0) or max_samples < 1:
-        raise ValueError("Probe step and --max-samples must be positive")
-    count = -(-(end - start) // step)
-    if count > max_samples:
-        raise ValueError(
-            f"Probe would check {count} instants (limit {max_samples}). "
-            "Shorten the range, increase the step, or raise --max-samples."
-        )
-    return count
+def check_rows(rows, rejected, zones, bad_rows, dsn, library):
+    """Compare rows in the requested zones, or each row in its own zone if zones is None."""
+    per_row = zones is None
+    if per_row:
+        groups = {}
+        for row in rows:
+            groups.setdefault(row.zone, []).append((row.id, row.instant))
+        groups = dict(sorted(groups.items()))
+    else:
+        groups = dict.fromkeys(zones, [(row.id, row.instant) for row in rows])
+    with postgres_connection(dsn) as connection:
+        reports = [compare(group, key, connection, library) for key, group in groups.items()]
+    if per_row:
+        for report in reports:
+            report["rows"] = len(groups[report["zone"]])
+    report, status = combine_reports(reports, inventory=per_row)
+    if per_row or bad_rows != "fail":
+        report["rejected"] = rejected
+        if "summary" in report:
+            report["summary"]["rejected"] = rejected["count"]
+        if bad_rows == "report" and rejected["count"]:
+            status = 1
+    return report, status
 
 
-def iter_probe_instants(start, step, count):
-    first = datetime.combine(start, time(), UTC)
-    return (first + index * step for index in range(count))
+def check_table(data, *, zone: str | None = None, zone_col: str | None = None, id_col: str = "id",
+                ts_col: str = "timestamp", amount_col: str | None = None, naive_as_utc: bool = False,
+                bad_rows: str = "report", dsn: str | None = None, library: str = "zoneinfo") -> dict:
+    """Compare a CSV or Parquet path, pyarrow.Table or pandas DataFrame with PostgreSQL.
+
+    Pass one zone for every row, or zone_col to read a zone per row. Returns the
+    report 'tzskew check' prints. With no explicit dsn, reads TZSKEW_DSN.
+    """
+    if (zone is None) == (zone_col is None):
+        raise ValueError("Pass exactly one of zone and zone_col")
+    if library not in PYTHON_LIBRARIES:
+        raise ValueError(f"Unknown Python timezone library: {library!r}")
+    if zone is not None:
+        python_zone(zone, library)
+    rows, rejected = read_rows(
+        data, id_col=id_col, ts_col=ts_col, zone_col=zone_col, amount_col=amount_col,
+        naive_as_utc=naive_as_utc, bad_rows=bad_rows, zone_exists=zone_lookup(library),
+    )
+    connection_string = database_dsn() if dsn is None else dsn
+    zones = None if zone is None else [zone]
+    try:
+        return check_rows(rows, rejected, zones, bad_rows, connection_string, library)[0]
+    except psycopg.Error as exc:
+        raise RuntimeError(postgres_error_message(exc, connection_string)) from None
 
 
 def probe_instants(start, end, step):
@@ -374,37 +359,6 @@ def disagreement_spans(instants, python_offsets, postgres_offsets, step):
     return summarize_spans(zip(instants, python_offsets, postgres_offsets, strict=True), step)
 
 
-def summarize_spans(samples, step):
-    """Merge consecutive samples that disagree in the same way into spans."""
-    spans = []
-    previous = None
-    for instant, python, postgres in samples:
-        if python == postgres:
-            previous = None
-            continue
-        other_date = (
-            (instant + timedelta(seconds=python)).date()
-            != (instant + timedelta(seconds=postgres)).date()
-        )
-        key = (python, postgres)
-        if previous is not None and previous[0] == key and previous[1] + step == instant:
-            span = spans[-1]
-            span["last_utc"] = instant.isoformat()
-            span["samples"] += 1
-            span["samples_on_other_date"] += other_date
-        else:
-            spans.append({
-                "first_utc": instant.isoformat(),
-                "last_utc": instant.isoformat(),
-                "python_offset": format_offset(python),
-                "postgres_offset": format_offset(postgres),
-                "samples": 1,
-                "samples_on_other_date": int(other_date),
-            })
-        previous = (key, instant)
-    return spans
-
-
 def requested_zones(options):
     """Return the --zone values in order without repeats, after checking each."""
     zones = list(dict.fromkeys(options.zone))
@@ -414,39 +368,83 @@ def requested_zones(options):
     return zones
 
 
-def combine_reports(reports, *, inventory=False):
-    zones = [report["zone"] for report in reports]
-    postgres_unrecognized = []
-    python_unrecognized = []
-    disagreeing = []
-    for report in reports:
-        key = report["zone"]
-        if report.get("postgres_recognizes_zone") is False:
-            postgres_unrecognized.append(key)
-        elif report.get("python_recognizes_zone") is False:
-            python_unrecognized.append(key)
-        elif report.get("disagreements") or report.get("moved_transactions"):
-            disagreeing.append(key)
-    disagree = len(postgres_unrecognized) + len(python_unrecognized) + len(disagreeing)
-    status = int(disagree > 0)
-    if len(reports) == 1 and not inventory:
-        return reports[0], status
-    summary = {"zones": len(zones), "agree": len(zones) - disagree, "disagree": disagree,
-               "postgres_unrecognized": postgres_unrecognized, "python_unrecognized": python_unrecognized,
-               "disagreeing": disagreeing}
-    return {"zones": zones, "reports": reports, "summary": summary}, status
-
-
 def check_command(options):
     # Check every input before asking for a connection.
-    if "all" in options.zone:
+    if "all" in (options.zone or ()):
         raise ValueError("--zone all is only supported by probe")
-    zones = requested_zones(options)
-    transactions = read_transactions(options.csv)
-    dsn = database_dsn()
-    with postgres_connection(dsn) as connection:
-        reports = [compare(transactions, key, connection, options.python_engine) for key in zones]
-    return combine_reports(reports)
+    zones = requested_zones(options) if options.zone else None
+    defaults = (options.id_col, options.ts_col, options.bad_rows) == (None, None, None)
+    bad_rows = options.bad_rows or "fail"
+    if (defaults and zones and options.amount_col is None and not options.naive_as_utc
+            and not is_parquet(options.csv)):
+        # The strict id,timestamp fixture reader, whatever the file is called.
+        rows = [Row(key, instant, None, None) for key, instant in read_transactions(options.csv)]
+        rejected = None
+    else:
+        rows, rejected = read_rows(
+            options.csv, id_col="id" if options.id_col is None else options.id_col,
+            ts_col="timestamp" if options.ts_col is None else options.ts_col, zone_col=options.zone_col,
+            amount_col=options.amount_col, naive_as_utc=options.naive_as_utc,
+            bad_rows=bad_rows, zone_exists=zone_lookup(options.python_engine),
+        )
+    return check_rows(rows, rejected, zones, bad_rows, database_dsn(), options.python_engine)
+
+
+def sampling_grid(options, inventory):
+    """Return (start, end, step, report entry, label) for the probe and diff-rules options."""
+    start = options.start or datetime.now(UTC).date()
+    end = options.end or start + timedelta(days=731)
+    if options.step_seconds is None:
+        minutes = options.step_minutes
+        if minutes is None:
+            minutes = 60 if inventory else 15
+        if not 1 <= minutes <= 1440:
+            raise ValueError("--step-minutes must be between 1 and 1440")
+        return start, end, timedelta(minutes=minutes), {"step_minutes": minutes}, f"{minutes} min"
+    seconds = options.step_seconds
+    if not 1 <= seconds <= 86400:
+        raise ValueError("--step-seconds must be between 1 and 86400")
+    return start, end, timedelta(seconds=seconds), {"step_seconds": seconds}, f"{seconds} sec"
+
+
+def diff_rules_command(options):
+    inventory = "all" in options.zone
+    if inventory and options.zone != ["all"]:
+        raise ValueError("--zone all must be used on its own")
+    start, end, step, spacing, step_label = sampling_grid(options, inventory)
+    count = probe_count(start, end, step, options.max_samples)
+    old, new = open_source(options.old), open_source(options.new)
+    if inventory:
+        zones = len(inventory_names(old, new))
+        differing = sum(old.data[name] != new.data[name] for name in old.names() & new.names())
+        later = sum(recurrence_grid(last_sample_year(start, step, count), step, options.max_samples)[1].values())
+        print(
+            f"tzskew: comparing {zones} zones at {step_label}; {differing} with different data, each sampled "
+            f"{count} times in the range and {later} times in the three later years "
+            f"(~{differing * (count + later)} samples)",
+            file=sys.stderr,
+        )
+    return diff_report(options.zone, old=old, new=new, start=start, end=end, step=step,
+                       max_samples=options.max_samples, spacing=spacing)
+
+
+def upgrade_check_command(options):
+    if (options.format == "csv") != (options.out is not None):
+        raise ValueError("--format csv and --out DIR must be used together")
+    if options.zone and len(options.zone) > 1:
+        raise ValueError("upgrade-check takes one --zone; use --zone-col for a zone per row")
+    if options.out is not None:
+        check_output_directory(options.out)
+    report = upgrade_check(
+        options.csv, old=options.old, new=options.new, zone=options.zone and options.zone[0],
+        zone_col=options.zone_col, id_col=options.id_col, ts_col=options.ts_col,
+        amount_col=options.amount_col, naive_as_utc=options.naive_as_utc, bad_rows=options.bad_rows,
+    )
+    rejected = options.bad_rows == "report" and report["rejected"]["count"]
+    status = int(bool(report["moved_rows"] or rejected))
+    if options.out is not None:
+        report = write_csv_report(report, options.out, options.amount_col is not None)
+    return report, status
 
 
 def probe_command(options):
@@ -459,23 +457,7 @@ def probe_command(options):
                         else zoneinfo.available_timezones())
     else:
         zones = requested_zones(options)
-    start = options.start or datetime.now(UTC).date()
-    end = options.end or start + timedelta(days=731)
-    if options.step_seconds is None:
-        minutes = options.step_minutes
-        if minutes is None:
-            minutes = 60 if inventory else 15
-        if not 1 <= minutes <= 1440:
-            raise ValueError("--step-minutes must be between 1 and 1440")
-        spacing = {"step_minutes": minutes}
-        step = timedelta(minutes=minutes)
-        step_label = f"{minutes} min"
-    else:
-        if not 1 <= options.step_seconds <= 86400:
-            raise ValueError("--step-seconds must be between 1 and 86400")
-        spacing = {"step_seconds": options.step_seconds}
-        step = timedelta(seconds=options.step_seconds)
-        step_label = f"{options.step_seconds} sec"
+    start, end, step, spacing, step_label = sampling_grid(options, inventory)
     count = probe_count(start, end, step, options.max_samples)
     dsn = database_dsn()
     reports = []
@@ -698,7 +680,7 @@ def database_dsn():
     return dsn
 
 
-COMMANDS = ("check", "probe", "baseline")
+COMMANDS = ("check", "probe", "baseline", "diff-rules", "upgrade-check")
 TOP_LEVEL_OPTIONS = ("-h", "--help", "--version")
 
 
@@ -710,6 +692,44 @@ def tzskew_version():
         return "unknown (not installed)"
 
 
+def add_data_arguments(parser, zone_help):
+    parser.add_argument("csv", metavar="data", type=Path, help="CSV or Parquet file or directory")
+    zones = parser.add_mutually_exclusive_group(required=True)
+    zones.add_argument("--zone", action="append", help=zone_help)
+    zones.add_argument("--zone-col", help="Column with each row's IANA reporting timezone")
+    add_input_arguments(parser)
+
+
+def add_grid_arguments(parser):
+    parser.add_argument(
+        "--start", type=date.fromisoformat, help="First UTC day (default: today)"
+    )
+    parser.add_argument(
+        "--end", type=date.fromisoformat,
+        help="UTC day after the last sample (default: start + 731 days)",
+    )
+    spacing = parser.add_mutually_exclusive_group()
+    spacing.add_argument(
+        "--step-minutes", type=int,
+        metavar="1-1440", help="Grid spacing (default: 15, or 60 for --zone all)",
+    )
+    spacing.add_argument(
+        "--step-seconds", type=int, metavar="1-86400",
+        help="Grid spacing in seconds for a finer probe",
+    )
+    parser.add_argument(
+        "--max-samples", type=int, default=MAX_PROBE_INSTANTS,
+        help=f"Maximum samples per zone (default: {MAX_PROBE_INSTANTS})",
+    )
+
+
+def add_source_arguments(parser):
+    sources = ("system (first directory in zoneinfo.TZPATH), tzdata or pytz (the installed package's data), "
+               "a directory of compiled zone files, or a tzdata or pytz wheel")
+    parser.add_argument("--old", required=True, metavar="SOURCE", help=f"Timezone data in use now: {sources}")
+    parser.add_argument("--new", required=True, metavar="SOURCE", help="Candidate timezone data, given the same way")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="tzskew",
@@ -717,25 +737,23 @@ def build_parser():
         epilog=(
             "Without a command, arguments go to 'check', so "
             "'tzskew --zone ZONE events.csv' still works. A CSV file named "
-            "check, probe or baseline needs the explicit form, "
+            f"{', '.join(COMMANDS[:-1])} or {COMMANDS[-1]} needs the explicit form, "
             "'tzskew check --zone ZONE probe'."
         ),
     )
     parser.add_argument("--version", action="version", version=f"tzskew {tzskew_version()}")
     commands = parser.add_subparsers(
-        dest="command", required=True, metavar="{check,probe,baseline}"
+        dest="command", required=True, metavar="{" + ",".join(COMMANDS) + "}"
     )
 
     check = commands.add_parser(
-        "check", help="Compare Python and PostgreSQL dates for a CSV of transactions",
-        description="Compare the reporting dates Python and PostgreSQL give a CSV of transactions.",
+        "check", help="Compare Python and PostgreSQL dates for a file of transactions",
+        description="Compare the reporting dates Python and PostgreSQL give a CSV or Parquet file of transactions.",
     )
-    check.add_argument("csv", type=Path, help="CSV with id,timestamp columns")
-    check.add_argument(
-        "--zone", required=True, action="append",
-        help="IANA reporting timezone; repeat to check several zones",
-    )
-    check.set_defaults(handler=check_command)
+    add_data_arguments(check, "IANA reporting timezone; repeat to check several zones")
+    # An explicit table option opts out of the strict legacy CSV reader, even
+    # when the caller spells out the default value.
+    check.set_defaults(handler=check_command, id_col=None, ts_col=None, bad_rows=None)
     python_engine_help = "Python timezone library to compare (default: zoneinfo)"
     check.add_argument(
         "--python-engine", choices=PYTHON_LIBRARIES, default="zoneinfo", help=python_engine_help
@@ -752,26 +770,7 @@ def build_parser():
         "--zone", required=True, action="append",
         help="IANA reporting timezone; repeat for several zones, or use 'all' for the full inventory",
     )
-    probe.add_argument(
-        "--start", type=date.fromisoformat, help="First UTC day (default: today)"
-    )
-    probe.add_argument(
-        "--end", type=date.fromisoformat,
-        help="UTC day after the last sample (default: start + 731 days)",
-    )
-    spacing = probe.add_mutually_exclusive_group()
-    spacing.add_argument(
-        "--step-minutes", type=int,
-        metavar="1-1440", help="Grid spacing (default: 15, or 60 for --zone all)",
-    )
-    spacing.add_argument(
-        "--step-seconds", type=int, metavar="1-86400",
-        help="Grid spacing in seconds for a finer probe",
-    )
-    probe.add_argument(
-        "--max-samples", type=int, default=MAX_PROBE_INSTANTS,
-        help=f"Maximum samples per zone (default: {MAX_PROBE_INSTANTS})",
-    )
+    add_grid_arguments(probe)
     probe.add_argument(
         "--python-engine", choices=PYTHON_LIBRARIES, default="zoneinfo", help=python_engine_help
     )
@@ -801,11 +800,50 @@ def build_parser():
             help="Where dates come from; python means zoneinfo (default: python)",
         )
         source.add_argument("--dates", type=Path, help="Pipeline CSV with id,reporting_date")
+
+    rules = commands.add_parser(
+        "diff-rules", help="Compare the offsets of two timezone database versions",
+        description=(
+            "Compare the UTC offsets two timezone database versions give, with no PostgreSQL. Both are read "
+            "through zoneinfo, so a pytz source compares pytz's data and not its conversion code."
+        ),
+    )
+    add_source_arguments(rules)
+    rules.add_argument(
+        "--zone", required=True, action="append",
+        help="IANA timezone; repeat for several zones, or use 'all' for every zone in either source",
+    )
+    add_grid_arguments(rules)
+    rules.set_defaults(handler=diff_rules_command)
+
+    upgrade = commands.add_parser(
+        "upgrade-check", help="Find rows whose date moves between two timezone database versions",
+        description=(
+            "Compare the reporting dates two timezone database versions give a CSV or Parquet file of "
+            "transactions, with no PostgreSQL. Exits 1 if any row moves to another date."
+        ),
+    )
+    add_data_arguments(upgrade, "IANA reporting timezone for every row")
+    add_source_arguments(upgrade)
+    upgrade.add_argument(
+        "--format", choices=("json", "csv"), default="json",
+        help="Print everything as JSON, or write the rows to CSV files in --out (default: json)",
+    )
+    upgrade.add_argument(
+        "--out", type=Path, metavar="DIR",
+        help="Directory for the CSV files, created if missing; existing results are never overwritten",
+    )
+    upgrade.set_defaults(handler=upgrade_check_command)
     return parser
 
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    # argparse accepted these abbreviations of --zone until --zone-col made them ambiguous.
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        args[index] = re.sub(r"^--z(on?)?(?==|$)", "--zone", arg)
     # Keep the 0.x form 'tzskew --zone ZONE events.csv' working.
     if args and args[0] not in (*COMMANDS, *TOP_LEVEL_OPTIONS):
         args.insert(0, "check")
@@ -821,7 +859,8 @@ def main(argv=None):
     except psycopg.Error as exc:
         parser.exit(2, f"tzskew: {postgres_error_message(exc, os.environ.get('TZSKEW_DSN', ''))}\n")
     except (OSError, ValueError, OverflowError, csv.Error) as exc:
-        parser.exit(2, f"tzskew: {exc}\n")
+        message = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda m: repr(m[0])[1:-1], str(exc))
+        parser.exit(2, f"tzskew: {message}\n")
 
     json.dump(report, sys.stdout, indent=2)
     print()
