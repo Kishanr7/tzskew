@@ -6,6 +6,8 @@ It can also compare two versions of the timezone database without PostgreSQL, an
 
 For pipelines that already produce business dates, compare two Python datasets or two Spark DataFrames by transaction ID. Save the affected rows and use them to decide whether to publish the batch. See [Compare business dates in a pipeline](#compare-business-dates-in-a-pipeline).
 
+![tzskew demo: Python and PostgreSQL disagree on txn-2, upgrade-check shows the move, diff-rules shows the rule change](https://raw.githubusercontent.com/Kishanr7/tzskew/main/docs/demo.gif)
+
 | Question | Use |
 | --- | --- |
 | On which dates will Python and PostgreSQL disagree? | [`tzskew probe`](#try-it) |

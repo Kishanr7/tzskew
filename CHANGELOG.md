@@ -13,6 +13,7 @@
 - `upgrade-check` lists the rows that change reporting date between two timezone database versions, with daily counts and amounts. `--format csv --out DIR` writes CSV files.
 - Python functions `check_table`, `diff_rules` and `upgrade_check`. `check_table` and `upgrade_check` also accept a `pyarrow.Table` or a pandas DataFrame.
 - `docs/ci-example.yml`, a GitHub Actions workflow that tests a tzdata bump.
+- A demo GIF in the README, rendered from `docs/demo.tape`.
 
 ### Changed
 
