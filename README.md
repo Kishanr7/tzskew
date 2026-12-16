@@ -128,7 +128,7 @@ These options work on `check` and `upgrade-check`:
 | --- | --- |
 | `--zone-col` | Reads each row's IANA zone from a column. Replaces `--zone`. |
 | `--id-col`, `--ts-col` | Name the ID and timestamp columns. Defaults are `id` and `timestamp`. |
-| `--amount-col` | Names a column of integer minor units. Use a different column from the timestamp. A decimal column with a fractional scale, such as `decimal(10,2)`, is refused. `check` only validates it. `upgrade-check` reports the amounts. |
+| `--amount-col` | Names a column of integer minor units. Use a different column from the ID and the timestamp. A decimal column with a fractional scale, such as `decimal(10,2)`, is refused. `check` only validates it. `upgrade-check` reports the amounts. |
 | `--naive-as-utc` | Reads timestamps without a timezone as UTC. Spark's INT96 Parquet timestamps need this. |
 | `--bad-rows` | `fail` (default) stops at the first bad row. `report` and `ignore` skip bad rows and list them. Only `report` makes the exit status **1** for them. |
 

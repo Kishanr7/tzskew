@@ -1,25 +1,22 @@
 # Changelog
 
-## 0.9.0 (unreleased)
+## 0.9.0 (2026-12-16)
 
 ### Added
 
-- `check` reads Parquet files and directories, including Hive partitions. Install with `tzskew[parquet]`.
+- `check` reads Parquet files and directories, including Hive partitions. Install with `tzskew[parquet]`. Parquet input rejects ambiguous fields and incompatible types before conversion. Hive partition IDs retain leading zeros.
 - `check --zone-col` reads each row's zone from a column. The output has the multi-zone shape, with `rows` in each report.
-- `--id-col`, `--ts-col` and `--amount-col` name the input columns. `--naive-as-utc` reads timestamps without a timezone as UTC, such as Spark's INT96 Parquet.
-- `--amount-col` takes integer minor units. A decimal column with a fractional scale, such as `decimal(10,2)`, is refused.
+- `--id-col`, `--ts-col` and `--amount-col` name the input columns. Explicit table options select CSV columns by name, even when set to their defaults. `--naive-as-utc` reads timestamps without a timezone as UTC, such as Spark's INT96 Parquet.
+- `--amount-col` takes integer minor units, in a column other than the ID and timestamp columns. A decimal column with a fractional scale, such as `decimal(10,2)`, is refused.
 - `--bad-rows report` and `--bad-rows ignore` skip bad rows and list them with a reason under `rejected`. Rejected rows set the exit code to 1 with `report` only.
-- `diff-rules` compares the offsets of two timezone database versions without PostgreSQL, and says whether the differences recur. Sources are `system`, `tzdata`, `pytz`, a directory or a wheel.
+- `diff-rules` compares the offsets of two timezone database versions without PostgreSQL, and says whether the differences recur. Sources are `system`, `tzdata`, `pytz`, a directory or a wheel. An explicit `Factory` lookup works when the source provides it. `diff-rules --zone all` exits 2 if neither source has an eligible zone.
 - `upgrade-check` lists the rows that change reporting date between two timezone database versions, with daily counts and amounts. `--format csv --out DIR` writes CSV files.
-- Python functions `check_table`, `diff_rules` and `upgrade_check`. `check_table` and `upgrade_check` also accept a `pyarrow.Table` or a pandas DataFrame.
+- Python functions `check_table`, `diff_rules` and `upgrade_check`. `check_table` and `upgrade_check` also accept a `pyarrow.Table` or a pandas DataFrame. `diff_rules` requires date-only bounds.
 - `docs/ci-example.yml`, a GitHub Actions workflow that tests a tzdata bump.
 - A demo GIF in the README, rendered from `docs/demo.tape`.
 
 ### Changed
 
-- Explicit table options select CSV columns by name, even when set to their defaults.
-- Parquet input rejects ambiguous fields and incompatible types before conversion. Hive partition IDs retain leading zeros.
-- `diff_rules` requires date-only bounds. An explicit `Factory` lookup works when the source provides it. `diff-rules --zone all` exits 2 if neither source has an eligible zone.
 - A directory or a `.parquet` path given to `check` is now read as Parquet. The defaults of `check` are otherwise unchanged: a plain `id,timestamp` CSV is read and reported as before.
 
 ## 0.8.2 (2026-12-11)

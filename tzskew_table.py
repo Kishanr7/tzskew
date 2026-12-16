@@ -345,6 +345,8 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
         raise ValueError(f"bad_rows must be one of {', '.join(BAD_ROWS)}, not {bad_rows!r}")
     if amount_col is not None and amount_col == ts_col:
         raise ValueError("Timestamp and amount must use different columns")
+    if amount_col is not None and amount_col == id_col:
+        raise ValueError("ID and amount must use different columns")
     columns = list(dict.fromkeys(
         column for column in (id_col, ts_col, zone_col, amount_col) if column is not None
     ))
