@@ -256,7 +256,7 @@ class UpgradeCheckTests(TestCase):
                          ["1,America/Vancouver,2026-11-02T07:30:00+00:00,2026-11-01,2026-11-02"])
         self.assertEqual(files["rejected_rows.csv"], "row_index,id,reason\r\n2,3,null_timestamp\r\n")
 
-    @unittest.skipUnless(pa and pd, "pandas and pyarrow are not installed")
+    @unittest.skipUnless(pa and pd, "needs pandas and pyarrow")
     def test_dataframe(self):
         frame = pd.read_csv(EXAMPLE, parse_dates=["timestamp"])
         options = {"zone_col": "zone", "amount_col": "amount_minor"}

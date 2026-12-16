@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from tzskew_table import add_input_arguments, is_parquet, parse_timestamp, read_rows
+from tzskew_table import add_input_arguments, is_parquet, parse_timestamp, read_rows, whole_amount
 
 try:
     import pyarrow as pa
@@ -21,7 +21,7 @@ except ImportError:
     pd = None
 
 needs_pyarrow = unittest.skipUnless(pa, "pyarrow is not installed")
-needs_pandas = unittest.skipUnless(pa and pd, "pandas and pyarrow are not installed")
+needs_pandas = unittest.skipUnless(pa and pd, "needs pandas and pyarrow")
 
 VANCOUVER = "America/Vancouver"
 GOOD = "2026-11-02T07:30:00Z"
@@ -137,6 +137,13 @@ class CsvTests(TableTestCase):
         path = self.write(f"id,timestamp\na,{GOOD}\na,{GOOD}\nb,\n")
         self.assert_fails("no valid rows.*2 duplicate_id, 1 null_timestamp", path, bad_rows="ignore")
 
+        path = self.write("id,timestamp\na,2026-11-02T07:30:00\n")
+        self.assert_fails(r"no valid rows \(1 naive_timestamp\) \(use --naive-as-utc if", path, bad_rows="report")
+
+    def test_decimals_with_places_are_not_minor_units(self):
+        self.assertIsNone(whole_amount(Decimal("5.00")))
+        self.assertEqual(whole_amount(Decimal("5")), 5)
+
     def test_naive_strings_as_utc_keep_other_checks(self):
         path = self.write("id,timestamp\nnaive,2026-11-02T07:30:00\noffset,2026-11-02T00:30:00-07:00\n"
                           "leap,2026-12-31T23:59:60\nfine,2026-11-02T07:30:00.1234567\n")
@@ -238,7 +245,7 @@ class ArrowTests(TableTestCase):
 
     def test_naive_arrow_timestamps(self):
         data = stamps([0], tz=None)
-        self.assert_fails("Row 0 requires a timestamp with a timezone", data)
+        self.assert_fails(r"Row 0 requires a timestamp with a timezone \(use --naive-as-utc if", data)
         self.assertEqual(read_rows(data, naive_as_utc=True)[0][0].instant, datetime(1970, 1, 1, tzinfo=UTC))
 
     def test_id_types(self):
@@ -261,8 +268,8 @@ class ArrowTests(TableTestCase):
                 self.assert_fails(message, table(**{"zone": ["UTC"], **columns}), zone_col="zone")
 
     def test_amounts(self):
-        cases = [(5, 5), ("+5", 5), (Decimal("5.00"), 5), (5.0, 5), (-5.0, -5), (None, None), (True, None),
-                 (Decimal("5.01"), None), ("9" * 39, None), ("9" * 38, 10**38 - 1), (5.5, None), (float("nan"), None), (float("inf"), None),
+        cases = [(5, 5), ("+5", 5), (Decimal("5"), 5), (5.0, 5), (-5.0, -5), (None, None), (True, None),
+                 ("9" * 39, None), ("9" * 38, 10**38 - 1), (5.5, None), (float("nan"), None), (float("inf"), None),
                  (2.0**53, None), ("5.0", None), ("٥", None), ("5\n", None), (date(2026, 1, 1), None)]
         for value, expected in cases:
             with self.subTest(value=value):
@@ -272,6 +279,25 @@ class ArrowTests(TableTestCase):
                 else:
                     amount = read_rows(data, amount_col="amount")[0][0].amount
                     self.assertEqual((type(amount), amount), (int, expected))
+
+    def test_decimal_amounts_need_scale_zero(self):
+        def amounts(text, kind):
+            return table(amount=pa.array([Decimal(text)], kind))
+
+        message = (r"^Column 'amount' is decimal\(10,2\); tzskew needs integer minor units such as cents\. "
+                   r"Multiply by 10\*\*2 and cast to an integer type\.$")
+        dollars = amounts("5.00", pa.decimal128(10, 2))
+        directory = self.directory / "mixed"
+        directory.mkdir()
+        pq.write_table(dollars, self.directory / "dollars.parquet")
+        pq.write_table(table(amount=[500]), directory / "a.parquet")
+        pq.write_table(dollars, directory / "b.parquet")
+        for data in (dollars, self.directory / "dollars.parquet", directory):
+            for bad_rows in ("fail", "ignore"):
+                with self.subTest(data=type(data), bad_rows=bad_rows):
+                    self.assert_fails(message, data, amount_col="amount", bad_rows=bad_rows)
+        whole = amounts("5", pa.decimal128(12, 0))
+        self.assertEqual(read_rows(whole, amount_col="amount")[0][0].amount, 5)
 
     def test_unreadable_parquet(self):
         path = self.directory / "events.parquet"

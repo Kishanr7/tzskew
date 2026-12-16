@@ -53,8 +53,8 @@ class DiffRulesCommandTests(TestCase):
     def test_all_prints_an_estimate_and_lists_missing_zones(self):
         status, report, err = self.run_main("--zone", "all", *RANGE)
         self.assertEqual(status, 1)
-        self.assertEqual(err, "tzskew: comparing 3 zones x 48 samples (~144 total) at 60 min, "
-                              "then three later years for each zone whose data differs\n")
+        self.assertEqual(err, "tzskew: comparing 3 zones at 60 min; 1 with different data, each sampled 48 times "
+                              "in the range and 26304 times in the three later years (~26352 samples)\n")
         self.assertEqual(report["reports"][0], {"zone": "Test/Gone", "new_has_zone": False})
         self.assertEqual(report["summary"], {
             "zones": 3, "agree": 1, "disagree": 2, "postgres_unrecognized": [],

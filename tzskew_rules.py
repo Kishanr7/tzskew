@@ -266,26 +266,34 @@ def offset_samples(old_zone, new_zone, start, step, count):
                int(instant.astimezone(new_zone).utcoffset().total_seconds()))
 
 
-def recurrence(old_zone, new_zone, after_year, step, max_samples=MAX_PROBE_INSTANTS):
-    """Say which of the three calendar years after ``after_year`` still differ."""
+def last_sample_year(start, step, count):
+    return (datetime.combine(start, time(), UTC) + (count - 1) * step).year
+
+
+def recurrence_grid(after_year, step, max_samples):
+    """Return (step, {year: samples}, report entry if coarser) for the three later years."""
     # Data can hold placeholders such as 9999-12-31, past which datetime has no years to scan.
     years = [year for year in range(after_year + 1, after_year + 4) if year < 9999]
-    if not years:
-        return {"years_checked": [], "years_with_differences": [], "every_year": None}
     lengths = [date(year + 1, 1, 1) - date(year, 1, 1) for year in years]
     coarser = {}
-    if -(-max(lengths) // step) > max_samples:
+    if years and -(-max(lengths) // step) > max_samples:
         # One spacing for all three years, so fit the longest.
         seconds = -(-max(lengths) // timedelta(seconds=max_samples))
         step = timedelta(seconds=seconds)
         coarser = {"step_seconds": seconds}
+    return step, {year: -(-length // step) for year, length in zip(years, lengths, strict=True)}, coarser
+
+
+def recurrence(old_zone, new_zone, after_year, step, max_samples=MAX_PROBE_INSTANTS):
+    """Say which of the three calendar years after ``after_year`` still differ."""
+    step, counts, coarser = recurrence_grid(after_year, step, max_samples)
     differing = [
-        year for year, length in zip(years, lengths, strict=True)
+        year for year, count in counts.items()
         if any(old != new for _, old, new in offset_samples(
-            old_zone, new_zone, date(year, 1, 1), step, -(-length // step)))
+            old_zone, new_zone, date(year, 1, 1), step, count))
     ]
-    return {"years_checked": years, "years_with_differences": differing,
-            "every_year": differing == years, **coarser}
+    return {"years_checked": list(counts), "years_with_differences": differing,
+            "every_year": differing == list(counts) if counts else None, **coarser}
 
 
 def diff_report(zones, *, old, new, start=None, end=None, step=timedelta(minutes=15),
@@ -315,7 +323,7 @@ def diff_report(zones, *, old, new, start=None, end=None, step=timedelta(minutes
         if pair == (None, None):
             raise ValueError(f"Neither source has time zone {name!r} (old: {old.label}, new: {new.label})")
 
-    last_year = (datetime.combine(start, time(), UTC) + (count - 1) * step).year
+    last_year = last_sample_year(start, step, count)
     reports = []
     for name, (old_zone, new_zone) in pairs.items():
         if old_zone is None or new_zone is None:

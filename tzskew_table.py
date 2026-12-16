@@ -178,7 +178,18 @@ def check_file_types(pa, dataset, columns, naive_as_utc):
             raise ValueError(f"Parquet files disagree on column {column!r}: {' and '.join(sorted(found))}")
 
 
-def read_parquet(path, columns, *, id_col, ts_col, naive_as_utc):
+def check_amount_type(pa, name, kind):
+    """Refuse decimals with a fractional scale, where 5.00 dollars would pass as 5 cents."""
+    if pa.types.is_dictionary(kind):
+        kind = kind.value_type
+    if pa.types.is_decimal(kind) and kind.scale > 0:
+        raise ValueError(
+            f"Column {name!r} is decimal({kind.precision},{kind.scale}); tzskew needs integer minor units "
+            f"such as cents. Multiply by 10**{kind.scale} and cast to an integer type."
+        )
+
+
+def read_parquet(path, columns, *, id_col, ts_col, amount_col, naive_as_utc):
     pa = pyarrow_module()
     # Fail here on a missing path, which pyarrow would go on to try as a URI.
     path.stat()
@@ -188,6 +199,12 @@ def read_parquet(path, columns, *, id_col, ts_col, naive_as_utc):
             raise ValueError(f"No Parquet files in {path}")
         check_columns(dataset.schema.names, columns, "Parquet input")
         check_file_types(pa, dataset, {id_col, ts_col}, naive_as_utc)
+        if amount_col is not None:
+            # Every file, because pyarrow casts later ones to the first file's type.
+            for fragment in dataset.fragments:
+                schema = fragment.physical_schema
+                if amount_col in schema.names:
+                    check_amount_type(pa, amount_col, schema.field(amount_col).type)
         # INT96 defaults to nanoseconds, where dates outside 1677-2262 wrap to wrong ones.
         return pa.parquet.read_table(path, columns=columns, coerce_int96_timestamp_unit="us")
 
@@ -214,7 +231,7 @@ def whole_ids(values, name):
     return [int(value) if value is not None and value == value else None for value in values]
 
 
-def arrow_values(table, columns, *, id_col, ts_col, zone_col):
+def arrow_values(table, columns, *, id_col, ts_col, zone_col, amount_col):
     """Return ({column: list}, timestamp type or None when timestamps are text)."""
     pa = pyarrow_module()
     values, ts_type = {}, None
@@ -226,6 +243,8 @@ def arrow_values(table, columns, *, id_col, ts_col, zone_col):
                 column = column.cast(column.type.value_type)
             kind = column.type
             text = str(kind) in TEXT_TYPES
+            if name == amount_col:
+                check_amount_type(pa, name, kind)
             if name == id_col and pa.types.is_float64(kind):
                 values[name] = whole_ids(column.to_pylist(), name)
                 continue
@@ -269,7 +288,7 @@ def to_instant(value, line, ts_type, naive_as_utc):
             reason = "naive_timestamp" if isinstance(exc, NaiveTimestamp) else "invalid_timestamp"
             raise BadRow(reason, str(exc).removeprefix(f"CSV line {line} ")) from None
     if ts_type.tz is None and not naive_as_utc:
-        raise BadRow("naive_timestamp", "requires a timestamp with a timezone")
+        raise BadRow("naive_timestamp", "requires a timestamp with a timezone (use --naive-as-utc if they are UTC, as Spark INT96 files are)")
     try:
         # Floor: truncating toward zero would move instants before 1970 into the next second.
         return EPOCH + timedelta(microseconds=value * 10**6 // UNITS_PER_SECOND[ts_type.unit])
@@ -294,7 +313,7 @@ def whole_amount(value):
     elif type(value) is int:
         return value
     # pandas turns an integer column with a gap into floats.
-    elif (isinstance(value, Decimal) and value.is_finite()
+    elif (isinstance(value, Decimal) and value.is_finite() and value.as_tuple().exponent >= 0
           or isinstance(value, float) and abs(value) < 2**53) and int(value) == value:
         return int(value)
     return None
@@ -312,7 +331,8 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
     if isinstance(data, (str, Path)):
         path = Path(data)
         if is_parquet(path):
-            table = read_parquet(path, columns, id_col=id_col, ts_col=ts_col, naive_as_utc=naive_as_utc)
+            table = read_parquet(path, columns, id_col=id_col, ts_col=ts_col, amount_col=amount_col,
+                                 naive_as_utc=naive_as_utc)
         elif path.suffix.lower() == ".csv":
             label, position = "CSV line", "row"
             numbers, values = read_csv(path, columns)
@@ -332,7 +352,8 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
         )
     if table is not None:
         numbers = range(table.num_rows)
-        values, ts_type = arrow_values(table, columns, id_col=id_col, ts_col=ts_col, zone_col=zone_col)
+        values, ts_type = arrow_values(table, columns, id_col=id_col, ts_col=ts_col, zone_col=zone_col,
+                                       amount_col=amount_col)
     if not numbers:
         raise ValueError("Input must contain at least one row")
 
@@ -375,7 +396,8 @@ def read_rows(data, *, id_col="id", ts_col="timestamp", zone_col=None, amount_co
                 rejected.append({position: number, "id": key, "reason": reason})
     if not rows:
         counts = ", ".join(f"{count} {reason}" for reason, count in reasons.items())
-        raise ValueError(f"Input has no valid rows ({counts})")
+        hint = " (use --naive-as-utc if they are UTC, as Spark INT96 files are)" if "naive_timestamp" in reasons else ""
+        raise ValueError(f"Input has no valid rows ({counts}){hint}")
     return rows, {"count": reasons.total(), "by_reason": dict(reasons), "rows": rejected}
 
 

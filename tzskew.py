@@ -23,7 +23,7 @@ import psycopg.conninfo
 from tzskew_dates import compare_dates, compare_spark_dates
 from tzskew_rules import (
     MAX_PROBE_INSTANTS, combine_reports, diff_report, diff_rules, format_offset, iter_probe_instants,
-    open_source, probe_count, summarize_spans, system_tz_version,
+    last_sample_year, open_source, probe_count, recurrence_grid, summarize_spans, system_tz_version,
 )
 from tzskew_table import Row, add_input_arguments, is_parquet, parse_timestamp, read_rows
 from tzskew_upgrade import check_output_directory, upgrade_check, write_csv_report
@@ -414,9 +414,12 @@ def diff_rules_command(options):
     old, new = open_source(options.old), open_source(options.new)
     if inventory:
         zones = len(old.names() | new.names())
+        differing = sum(old.data[name] != new.data[name] for name in old.names() & new.names())
+        later = sum(recurrence_grid(last_sample_year(start, step, count), step, options.max_samples)[1].values())
         print(
-            f"tzskew: comparing {zones} zones x {count} samples (~{zones * count} total) at {step_label}, "
-            "then three later years for each zone whose data differs",
+            f"tzskew: comparing {zones} zones at {step_label}; {differing} with different data, each sampled "
+            f"{count} times in the range and {later} times in the three later years "
+            f"(~{differing * (count + later)} samples)",
             file=sys.stderr,
         )
     return diff_report(options.zone, old=old, new=new, start=start, end=end, step=step,

@@ -71,7 +71,7 @@ tzskew 0.8.2 added no detection power on these cases. The hand-written check han
 
 The hand-written solution took about 10 minutes and about 711 lines, including a 173-line reusable module. The tzskew one took about 12 minutes and about 309 lines of glue. The core comparison is about 150 lines once you know the cause.
 
-tzskew did help in two places. `probe` showed which zones were affected, when, and whether it would recur in about 2 seconds. The environment report named the versions in play (2025b and 2026f).
+tzskew did help in two places. `probe` showed which zones were affected, when, and whether it would recur in about 2 seconds. Each run's environment report named the IANA release Python used: 2025b in the pinned environment and 2026f with the operating system's files. tzskew reports PostgreSQL's server version, not its timezone release.
 
 The table input, `diff-rules` and `upgrade-check` added in 0.9.0 respond to these gaps, except the missing Spark engine. They have not been through the same evaluation.
 
@@ -126,7 +126,7 @@ These options work on `check` and `upgrade-check`:
 | --- | --- |
 | `--zone-col` | Reads each row's IANA zone from a column. Replaces `--zone`. |
 | `--id-col`, `--ts-col` | Name the ID and timestamp columns. Defaults are `id` and `timestamp`. |
-| `--amount-col` | Names a column of integer minor units. `check` only validates it. `upgrade-check` reports the amounts. |
+| `--amount-col` | Names a column of integer minor units. A decimal column with a fractional scale, such as `decimal(10,2)`, is refused. `check` only validates it. `upgrade-check` reports the amounts. |
 | `--naive-as-utc` | Reads timestamps without a timezone as UTC. Spark's INT96 Parquet timestamps need this. |
 | `--bad-rows` | `fail` (default) stops at the first bad row. `report` and `ignore` skip bad rows and list them. Only `report` makes the exit status **1** for them. |
 
