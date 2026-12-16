@@ -278,6 +278,12 @@ class UpgradeCheckTests(TestCase):
         with self.assertRaisesRegex(ValueError, "different columns"):
             self.api(data, zone=VANCOUVER, ts_col="at", amount_col="at")
 
+    def test_id_cannot_double_as_money(self):
+        path = self.write(f"100,2026-11-02T07:30:00Z,{VANCOUVER},5")
+        self.assert_error("ID and amount must use different columns", path, *BY_ZONE, "--amount-col", "id")
+        with self.assertRaisesRegex(ValueError, "ID and amount must use different columns"):
+            self.api(path, zone_col="zone", amount_col="id")
+
     @unittest.skipUnless(pa, "pyarrow is not installed")
     def test_parquet(self):
         path = self.root / "data.parquet"
